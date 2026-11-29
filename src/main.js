@@ -1742,7 +1742,11 @@ export default function activate(ctx) {
         h("span", { className: "gqc-stat-hero-number" }, currentRangeData.totalTokensFormatted || "0"),
         h("span", { className: "gqc-stat-hero-cost" }, currentRangeData.totalCostFormatted || "$0.00"),
         currentRangeData.totalTokens === 0
-          ? h("span", { style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)", marginTop: "4px" } }, "今日暂无消耗 · 点击「周」或「月」查看用量")
+          ? h("span", { style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)", marginTop: "4px" } },
+              usageRange === "today" ? "今日暂无消耗 · 点击「周」或「月」查看用量" : "所选时段暂无本地用量记录")
+          : null,
+        usageStats.warnings?.length
+          ? h("span", { role: "status", style: { fontSize: "11px", color: "var(--color-text-secondary, #52525b)" } }, usageStats.warnings.join(" "))
           : null
       ),
 

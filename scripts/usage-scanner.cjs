@@ -1,14 +1,13 @@
 /**
  * Local AI Token Usage Scanner & Aggregator
- * Authoritative integration with TokenTracker's hourly buckets + real-time live session scanning.
- * Captures historical usage as well as live turns generated today in OMP, Codex, and Claude.
+ * Uses TokenTracker when installed, otherwise reads legacy ledgers and native
+ * Codex / Claude session logs without requiring SQLite or TokenTracker.
  */
 
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-
-const home = os.homedir();
+const readline = require("readline");
 
 function normalizeModelName(m) {
   const name = String(m || "unknown").trim();
@@ -24,7 +23,7 @@ function formatTokens(tok) {
   return String(Math.round(n));
 }
 
-async function syncTokenTracker() {
+async function syncTokenTracker(home) {
   const syncFile = path.join(home, ".tokentracker", "tracker", "app", "src", "commands", "sync.js");
   if (!fs.existsSync(syncFile)) return;
 
@@ -47,13 +46,13 @@ async function syncTokenTracker() {
   }
 }
 
-async function scanTokenTrackerBuckets() {
+async function scanTokenTrackerBuckets(home) {
   const ttBase = path.join(home, ".tokentracker", "tracker", "cursor-store-v2", "generations");
   const syncFile = path.join(home, ".tokentracker", "tracker", "app", "src", "commands", "sync.js");
   if (!fs.existsSync(ttBase) && !fs.existsSync(syncFile)) return null;
 
   // 插件拉取时触发 TokenTracker 增量同步（涵盖 CodeBuddy、Codex、OMP、WorkBuddy、Claude 等全部 Agent）
-  await syncTokenTracker();
+  await syncTokenTracker(home);
 
   if (!fs.existsSync(ttBase)) return null;
 
@@ -91,7 +90,7 @@ async function scanTokenTrackerBuckets() {
 
     const core = JSON.parse(fs.readFileSync(corePath, "utf8"));
     const buckets = core.hourly?.buckets;
-    if (!buckets || typeof buckets !== "object") return null;
+    if (!buckets || typeof buckets !== "object" || !Object.keys(buckets).length) return null;
 
     // Load TokenTracker official computeRowCost
     let computeRowCost = null;
@@ -271,8 +270,120 @@ async function scanTokenTrackerBuckets() {
   }
 }
 
+function tokenNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function codexCounters(usage) {
+  return ["input_tokens", "output_tokens", "cached_input_tokens"].map(k => tokenNumber(usage?.[k]));
+}
+
+function sessionKey(engine, id) {
+  return JSON.stringify([engine, id]);
+}
+
+async function scanNativeSessions(home, env, indexedFiles, warnings) {
+  const files = new Map();
+  function addFile(file, engine, sessionId) {
+    if (!file.endsWith(".jsonl")) return;
+    try {
+      files.set(fs.realpathSync(file), { engine, sessionId });
+    } catch (err) {
+      if (err.code !== "ENOENT") warnings.add("部分本地会话文件无法读取，统计可能不完整。");
+    }
+  }
+  function walk(dir, engine) {
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const file = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(file, engine);
+        else if (entry.isFile()) addFile(file, engine);
+      }
+    } catch (err) {
+      if (err.code !== "ENOENT") warnings.add("部分本地会话目录无法读取，统计可能不完整。");
+    }
+  }
+  const codexHome = env.CODEX_HOME || path.join(home, ".codex");
+  walk(path.join(codexHome, "sessions"), "codex");
+  walk(path.join(codexHome, "archived_sessions"), "codex");
+  walk(path.join(env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), "projects"), "claude");
+  for (const file of indexedFiles) addFile(file.file_path, file.engine, file.session_id);
+
+  const entries = [];
+  const coveredSessions = new Set();
+  const seen = new Set();
+  for (const [file, metadata] of files) {
+    let id = metadata.sessionId || path.basename(file, ".jsonl");
+    let model = "unknown";
+    let previous = [0, 0, 0];
+    const input = fs.createReadStream(file, { encoding: "utf8" });
+    const lines = readline.createInterface({ input, crlfDelay: Infinity });
+    try {
+      for await (const line of lines) {
+        let record;
+        try { record = JSON.parse(line); } catch (_) { continue; } // Includes an unfinished live tail.
+        if (!record || typeof record !== "object") continue;
+        const payload = record.payload || {};
+        let usage, keys, counters;
+        if (metadata.engine === "codex") {
+          if (record.type === "session_meta") { id = payload.id || id; continue; }
+          if (record.type === "turn_context") { model = payload.model || model; continue; }
+          if (record.type === "token_usage_record" && payload.usage) {
+            usage = payload.usage;
+            const cumulative = payload.thread_token_usage;
+            if (cumulative) previous = codexCounters(cumulative);
+            keys = ["codex:response:" + (payload.response_id || JSON.stringify([id, record.timestamp, usage]))];
+            if (cumulative) keys.push("codex:total:" + JSON.stringify([id, ...previous]));
+            counters = codexCounters(usage);
+          } else if (record.type === "event_msg" && payload.type === "token_count" && payload.info) {
+            const info = payload.info;
+            if (info.total_token_usage) {
+              const total = codexCounters(info.total_token_usage);
+              keys = ["codex:total:" + JSON.stringify([id, ...total])];
+              const reset = total.some((n, i) => n < previous[i]);
+              counters = reset ? codexCounters(info.last_token_usage || info.total_token_usage)
+                : total.map((n, i) => n - previous[i]);
+              previous = total;
+            } else if (info.last_token_usage) {
+              counters = codexCounters(info.last_token_usage);
+              keys = ["codex:last:" + JSON.stringify([id, record.timestamp, ...counters])];
+            }
+          }
+          if (!counters) continue;
+          // Cached input is already included in Codex input_tokens; reasoning is in output_tokens.
+          counters = [Math.max(0, counters[0] - counters[2]), counters[1], counters[2]];
+        } else {
+          const message = record.message;
+          if (message?.role !== "assistant" || !message.usage) continue;
+          id = record.sessionId || id;
+          model = message.model || "unknown";
+          usage = message.usage;
+          counters = [tokenNumber(usage.input_tokens) + tokenNumber(usage.cache_creation_input_tokens),
+            tokenNumber(usage.output_tokens), tokenNumber(usage.cache_read_input_tokens)];
+          // Claude may store the same assistant usage on multiple content blocks.
+          keys = ["claude:" + JSON.stringify([id, message.id || record.uuid || record.timestamp, record.requestId])];
+        }
+        const ts = typeof record.timestamp === "number" ? record.timestamp : Date.parse(record.timestamp);
+        if (!Number.isFinite(ts) || !counters || counters[0] + counters[1] + counters[2] <= 0) continue;
+        coveredSessions.add(sessionKey(metadata.engine, id));
+        if (keys.some(key => seen.has(key))) continue;
+        keys.forEach(key => seen.add(key));
+        entries.push({ ts, engine: metadata.engine, sessionId: id, model: normalizeModelName(model),
+          input: counters[0], output: counters[1], cache: counters[2], total: counters[0] + counters[1] + counters[2] });
+      }
+    } catch (_) {
+      warnings.add("部分本地会话文件无法读取，统计可能不完整。");
+    } finally {
+      lines.close();
+      input.destroy();
+    }
+  }
+  return { entries, coveredSessions };
+}
+
 // ── Fallback Scanner (app.db + native session files) ─────────────────────────
-function scanFallback() {
+async function scanFallback(home, env) {
   const PRICING = {
     "gpt-5.6-luna": { in: 1.25, out: 5.0, cache: 0.3 },
     "gpt-5.6-terra": { in: 2.5, out: 10.0, cache: 0.6 },
@@ -294,14 +405,21 @@ function scanFallback() {
     return ((inp * p.in) + (out * p.out) + (cache * p.cache)) / 1000000;
   }
 
-  const allEntries = [];
+  let allEntries = [];
   const knownSessions = new Set();
+  const indexedFiles = [];
+  const warnings = new Set();
+  let sqlite;
+  try { sqlite = require("node:sqlite"); } catch (_) { /* Native logs also work on Node 20. */ }
   const appDbPath = path.join(home, ".ccgui-next", "app.db");
 
-  if (fs.existsSync(appDbPath)) {
+  if (sqlite && fs.existsSync(appDbPath)) {
+    let db;
     try {
-      const sqlite = require("node:sqlite");
-      const db = new sqlite.DatabaseSync(appDbPath, { readOnly: true });
+      db = new sqlite.DatabaseSync(appDbPath, { readOnly: true });
+      if (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sessions'").get()) {
+        indexedFiles.push(...db.prepare("SELECT engine, session_id, file_path FROM sessions WHERE engine IN ('codex', 'claude')").all());
+      }
       const tblList = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('usage_ledger', 'usage_ledger_legacy')").all();
       for (const t of tblList) {
         try {
@@ -319,6 +437,7 @@ function scanFallback() {
             allEntries.push({
               ts: Number(r.ts),
               engine: (r.engine || "other").toLowerCase(),
+              sessionId: r.session_id,
               model: normalizeModelName(r.model),
               input: inp,
               output: out,
@@ -327,16 +446,17 @@ function scanFallback() {
               cost: calcCost(r.model, inp, out, cache)
             });
           }
-        } catch (_) {}
+        } catch (_) { warnings.add("旧版用量记录读取失败，已尝试读取本地会话日志。"); }
       }
-    } catch (_) {}
+    } catch (_) { warnings.add("本地用量数据库读取失败，已尝试读取会话日志。"); }
+    finally { if (db) db.close(); }
   }
 
   const usageStatsDbPath = path.join(home, ".ccgui-next", "usage-stats.db");
-  if (fs.existsSync(usageStatsDbPath)) {
+  if (sqlite && fs.existsSync(usageStatsDbPath)) {
+    let sdb;
     try {
-      const sqlite = require("node:sqlite");
-      const sdb = new sqlite.DatabaseSync(usageStatsDbPath, { readOnly: true });
+      sdb = new sqlite.DatabaseSync(usageStatsDbPath, { readOnly: true });
       const sTblList = sdb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = 'events'").all();
       if (sTblList.length > 0) {
         const rows = sdb.prepare(`
@@ -353,6 +473,7 @@ function scanFallback() {
           allEntries.push({
             ts: Number(r.ts_ms),
             engine: (r.engine || "other").toLowerCase(),
+            sessionId: r.session_id,
             model: normalizeModelName(r.model),
             input: inp,
             output: out,
@@ -362,7 +483,15 @@ function scanFallback() {
           });
         }
       }
-    } catch (_) {}
+    } catch (_) { warnings.add("旧版用量数据库读取失败，已尝试读取本地会话日志。"); }
+    finally { if (sdb) sdb.close(); }
+  }
+
+  const native = await scanNativeSessions(home, env, indexedFiles, warnings);
+  // Native logs are authoritative for sessions they cover; retain legacy-only sessions.
+  allEntries = allEntries.filter(entry => !native.coveredSessions.has(sessionKey(entry.engine, entry.sessionId)));
+  for (const entry of native.entries) {
+    allEntries.push({ ...entry, cost: calcCost(entry.model, entry.input, entry.output, entry.cache) });
   }
 
   const now = new Date();
@@ -471,15 +600,16 @@ function scanFallback() {
     month: aggregate(allEntries, monthStart),
     all: aggregate(allEntries, 0),
     heatmap,
-    source: "local-appdb-scan",
+    source: native.entries.length ? "local-native-and-appdb-scan" : "local-appdb-scan",
+    warnings: [...warnings],
     fetchedAt: Date.now()
   };
 }
 
-async function runScan() {
-  const ttResult = await scanTokenTrackerBuckets();
+async function runScan({ homeDir = os.homedir(), env = process.env } = {}) {
+  const ttResult = await scanTokenTrackerBuckets(homeDir);
   if (ttResult) return ttResult;
-  return scanFallback();
+  return scanFallback(homeDir, env);
 }
 
 if (require.main === module) {

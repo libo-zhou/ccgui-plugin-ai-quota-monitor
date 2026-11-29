@@ -25,6 +25,9 @@ jobs:
           pnpm build
           pnpm validate
           node -e "const m=require('./manifest.json'); if (m.version !== process.env.GITHUB_REF_NAME) { throw new Error('Tag must equal manifest version'); }"
+      - name: Generate release checksums
+        working-directory: dist
+        run: sha256sum main.js manifest.json styles.css usage-scanner.cjs > checksums.txt
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
@@ -34,3 +37,4 @@ jobs:
             dist/manifest.json
             dist/styles.css
             dist/usage-scanner.cjs
+            dist/checksums.txt

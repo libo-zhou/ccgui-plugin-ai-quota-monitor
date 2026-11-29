@@ -25,6 +25,7 @@
 ## 使用要求
 
 - CC GUI 1.2.1 及以上（插件 SDK 0.3.25 及以上）。Grok 订阅和复用官方套餐渠道需要包含相应配额接口的宿主。
+- **本地用量统计**：需要 Node.js 20 及以上。已安装 TokenTracker 时优先读取其统计；未安装或没有统计数据时，直接读取 Codex 的 `~/.codex/sessions`、`archived_sessions` 和 Claude 的 `~/.claude/projects`，支持 `CODEX_HOME` / `CLAUDE_CONFIG_DIR` 自定义目录。兼容 Codex 新旧用量日志，自动去重，并避免重复计算缓存 Token。旧版 CC GUI 的 SQLite 用量表也会在 Node.js 提供 `node:sqlite` 时读取，新版 CC GUI 不含这些表也能统计原生日志。其他引擎仍依赖 TokenTracker 或旧版用量表；费用是估算值，不是账单金额。统计只覆盖本机已有记录，不会同步另一台电脑的历史。
 - **Antigravity / Gemini**：支持通过 Antigravity CLI (`agy`) 或 `omp` 查询，并在 Antigravity 中完成登录。插件默认开启智能探测：优先尝试 `agy` CLI，若未安装或执行异常则自动平滑回退至 `omp`。
 - **Codex**：安装 Node.js，并通过 Codex CLI 登录，使本机存在 `~/.codex/auth.json`。
 - **CodeBuddy**：安装 Node.js，复用 CodeBuddy CLI 的登录文件。只读取应用数据目录下的 `CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info`（Windows 根目录为 `%LOCALAPPDATA%`，macOS 为 `~/Library/Application Support`，Linux 为 `$XDG_DATA_HOME` 或 `~/.local/share`）。不遍历目录、不读取 WorkBuddy 或其他认证文件。需要该文件中存在有效的明文访问令牌；新版 CLI 的加密凭据及 IDE 的加密登录存储目前不支持，IDE 重新登录不会更新此文件。
@@ -43,7 +44,7 @@
 
 - `exec:agy`：运行 `agy -p /quota --output-format json` 获取 Antigravity 配额，智能首选。
 - `exec:omp`：运行 `omp usage --provider google-antigravity --json` 获取 Antigravity 配额，作为智能降级兜底。
-- `exec:node`：读取 `~/.codex/auth.json` 中的 Codex 登录访问令牌，以及上文指定的 CodeBuddy CLI 登录文件，并运行本地 TokenTracker 用量统计。登录令牌仅用于向对应服务查询，不写入插件存储或日志。
+- `exec:node`：读取 `~/.codex/auth.json` 中的 Codex 登录访问令牌，以及上文指定的 CodeBuddy CLI 登录文件，并运行本地 TokenTracker / 原生会话用量统计。原生扫描只提取时间、模型和 Token 数，不保存或上传对话正文。登录令牌仅用于向对应服务查询，不写入插件存储或日志。
 - `network:chatgpt.com`：通过 CC GUI 的网络代理向 `chatgpt.com` 请求 Codex 用量。
 - `network:copilot.tencent.com`：向腾讯云 `copilot.tencent.com` 请求 CodeBuddy 账号配额与积分用量。
 - `network:127.0.0.1:4096`：读取当前连接的 OpenCode 本地服务的 Go 配额和 Console 预算。
@@ -64,4 +65,4 @@ Codex 用量请求只发往声明的 `chatgpt.com` 域名；CodeBuddy 请求发�
 
 界面源码在 src/main.js，配额接口在 src/quota-services.js。两者在构建时合为根目录的 main.js，可直接从本地目录安装。插件没有运行时外部模块依赖。manifest.json 声明插件信息、权限与设置项，styles.css 定义状态栏和弹窗样式。
 
-运行 pnpm test 执行配额接口和展示偏好测试。pnpm build 会同步本地安装入口并生成 dist/ 发布包；pnpm validate 检查 manifest、权限声明、README 图片和发布产物。推送与 manifest 版本一致的 Git tag 后，GitHub Actions 会构建并发布安装所需的文件。
+运行 pnpm test 执行配额接口、展示偏好和本地用量扫描测试。pnpm build 会同步本地安装入口并生成 dist/ 发布包；pnpm validate 检查 manifest、权限声明、README 图片和发布产物。推送与 manifest 版本一致的 Git tag 后，GitHub Actions 会构建并发布安装所需的文件。

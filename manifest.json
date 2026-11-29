@@ -1,7 +1,7 @@
 {
   "id": "ai-quota-monitor",
   "name": "AI 配额与用量监控",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "sdkVersion": "^0.3.25",
   "tier": "js",
   "description": "查看 Gemini、Codex、CodeBuddy、OpenCode、Claude、Grok、GLM、Kimi 的配额与积分，最多自选三个页签展示，并统计本地 Token 用量、成本及热力图。",
