@@ -18,9 +18,13 @@ for (const screenshot of manifest.screenshots ?? []) {
   await mkdir(dirname(target), { recursive: true });
   await copyFile(resolve(root, screenshot), target);
 }
-await copyFile(resolve(root, "scripts/usage-scanner.cjs"), resolve(root, "usage-scanner.cjs"));
-await copyFile(resolve(root, "scripts/usage-scanner.cjs"), resolve(output, "usage-scanner.cjs"));
+const pricing = (await readFile(resolve(root, "scripts/usage-pricing.cjs"), "utf8"))
+  .replace('require("./pricing-snapshot.json")', await readFile(resolve(root, "scripts/pricing-snapshot.json"), "utf8"));
+const scanner = (await readFile(resolve(root, "scripts/usage-scanner.cjs"), "utf8"))
+  .replace('require("./usage-pricing.cjs")', '(() => { const module = { exports: {} };\n' + pricing + '\nreturn module.exports; })()');
+await writeFile(resolve(root, "usage-scanner.cjs"), scanner);
+await writeFile(resolve(output, "usage-scanner.cjs"), scanner);
 await mkdir(resolve(output, "scripts"), { recursive: true });
-await copyFile(resolve(root, "scripts/usage-scanner.cjs"), resolve(output, "scripts/usage-scanner.cjs"));
+await writeFile(resolve(output, "scripts/usage-scanner.cjs"), scanner);
 
 process.stdout.write("已从 src 生成本地安装入口及 dist 发布包（" + manifest.version + "）。\n");

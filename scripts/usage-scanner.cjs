@@ -8,6 +8,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const readline = require("readline");
+const { loadPricing, estimateCost, formatCost } = require("./usage-pricing.cjs");
 
 function normalizeModelName(m) {
   const name = String(m || "unknown").trim();
@@ -92,179 +93,23 @@ async function scanTokenTrackerBuckets(home) {
     const buckets = core.hourly?.buckets;
     if (!buckets || typeof buckets !== "object" || !Object.keys(buckets).length) return null;
 
-    // Load TokenTracker official computeRowCost
-    let computeRowCost = null;
-    try {
-      const pMod = require(path.join(home, ".tokentracker", "tracker", "app", "src", "lib", "pricing"));
-      if (typeof pMod.computeRowCost === "function") {
-        computeRowCost = pMod.computeRowCost;
-        if (typeof pMod.ensurePricingLoaded === "function") {
-          await pMod.ensurePricingLoaded();
-        }
-      }
-    } catch (_) {}
-
-    const pricingFile = path.join(home, ".tokentracker", "cache", "pricing.json");
-    const pricing = fs.existsSync(pricingFile) ? JSON.parse(fs.readFileSync(pricingFile, "utf8")) : {};
-
-    function fallbackCost(model, inp, out, cache) {
-      const m = String(model || "").toLowerCase();
-      let p = pricing[m];
-      if (!p) {
-        for (const [k, v] of Object.entries(pricing)) {
-          if (k.toLowerCase() === m || k.toLowerCase().endsWith("/" + m)) { p = v; break; }
-        }
-      }
-      p = p || { input_cost_per_token: 1.5e-6, output_cost_per_token: 5e-6, cache_read_input_token_cost: 0.3e-6 };
-      return (inp * (p.input_cost_per_token || 1.5e-6)) +
-             (out * (p.output_cost_per_token || 5e-6)) +
-             (cache * (p.cache_read_input_token_cost || (p.input_cost_per_token ? p.input_cost_per_token * 0.1 : 0.3e-6)));
+    const entries = [];
+    for (const [key, bucket] of Object.entries(buckets)) {
+      const [engine, model, timestamp] = key.split("|");
+      const t = bucket.totals || {};
+      const ts = Date.parse(timestamp);
+      if (!Number.isFinite(ts)) continue;
+      // TokenTracker excludes both cache reads and writes from input_tokens.
+      const parts = trackerPricingParts(t, engine);
+      const cacheWrite = tokenNumber(t.cache_creation_input_tokens ?? t.cache_write_input_tokens);
+      const input = tokenNumber(t.input_tokens) + cacheWrite;
+      const output = trackerOutput(t, engine);
+      const cache = tokenNumber(t.cached_input_tokens);
+      entries.push({ ts, engine: engine || "other", model: normalizeModelName(model), pricingModel: model,
+        input, output, cache, cacheWrite, aggregated: true, pricingParts: parts,
+        total: tokenNumber(t.total_tokens) || input + output + cache });
     }
-
-    const mergedBuckets = { ...buckets };
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const todayStartIso = new Date(todayStart).toISOString();
-    const weekStartIso = new Date(todayStart - ((now.getDay() + 6) % 7) * 86400000).toISOString();
-    const monthStartIso = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-
-    function aggregateBuckets(startIso) {
-      let totalTok = 0, totalCost = 0, totalIn = 0, totalOut = 0, totalCache = 0;
-      const pMap = {}, mMap = {};
-
-      for (const [key, b] of Object.entries(mergedBuckets)) {
-        const [provider, rawModel, ts] = key.split("|");
-        const model = normalizeModelName(rawModel);
-        if (!startIso || ts >= startIso) {
-          const t = b.totals || {};
-          const tok = t.total_tokens || 0;
-          const inp = t.input_tokens || 0;
-          const out = t.output_tokens || 0;
-          const cache = t.cached_input_tokens || 0;
-
-          let cost = 0;
-          if (computeRowCost) {
-            cost = computeRowCost({ ...t, model, source: provider });
-          } else {
-            cost = fallbackCost(model, inp, out, cache);
-          }
-
-          totalTok += tok;
-          totalCost += cost;
-          totalIn += inp;
-          totalOut += out;
-          totalCache += cache;
-
-          const pKey = String(provider || "OTHER").toUpperCase();
-          if (!pMap[pKey]) pMap[pKey] = { name: pKey, tokens: 0, cost: 0, models: new Set(), modelsMap: {} };
-          pMap[pKey].tokens += tok;
-          pMap[pKey].cost += cost;
-          pMap[pKey].models.add(model);
-          if (!pMap[pKey].modelsMap[model]) pMap[pKey].modelsMap[model] = { tokens: 0, cost: 0 };
-          pMap[pKey].modelsMap[model].tokens += tok;
-          pMap[pKey].modelsMap[model].cost += cost;
-
-          const mKey = String(model || "unknown");
-          if (!mMap[mKey]) mMap[mKey] = { name: mKey, tokens: 0, cost: 0, providers: new Set() };
-          mMap[mKey].tokens += tok;
-          mMap[mKey].cost += cost;
-          mMap[mKey].providers.add(pKey);
-        }
-      }
-
-      const allModels = Object.values(mMap).map(m => ({
-        name: m.name,
-        tokens: m.tokens,
-        tokensFormatted: formatTokens(m.tokens),
-        cost: m.cost,
-        costFormatted: "$" + m.cost.toFixed(2),
-        percent: totalTok > 0 ? Number(((m.tokens / totalTok) * 100).toFixed(1)) : 0,
-        providers: [...m.providers]
-      })).sort((a, b) => b.tokens - a.tokens);
-
-      const providers = Object.values(pMap).map(p => {
-        const pModels = Object.entries(p.modelsMap).map(([mName, mData]) => ({
-          name: mName,
-          tokens: mData.tokens,
-          tokensFormatted: formatTokens(mData.tokens),
-          cost: mData.cost,
-          costFormatted: "$" + mData.cost.toFixed(2),
-          percent: p.tokens > 0 ? Number(((mData.tokens / p.tokens) * 100).toFixed(1)) : 0
-        })).sort((a, b) => b.tokens - a.tokens);
-
-        return {
-          name: p.name,
-          tokens: p.tokens,
-          tokensFormatted: formatTokens(p.tokens),
-          cost: p.cost,
-          costFormatted: "$" + p.cost.toFixed(2),
-          percent: totalTok > 0 ? Number(((p.tokens / totalTok) * 100).toFixed(2)) : 0,
-          modelCount: p.models.size,
-          models: pModels
-        };
-      }).sort((a, b) => b.tokens - a.tokens);
-
-      // 全部汇总卡片
-      providers.unshift({
-        name: "全部",
-        isAll: true,
-        tokens: totalTok,
-        tokensFormatted: formatTokens(totalTok),
-        cost: totalCost,
-        costFormatted: "$" + totalCost.toFixed(2),
-        percent: 100.0,
-        modelCount: Object.keys(mMap).length,
-        models: allModels
-      });
-
-      return {
-        totalTokens: totalTok,
-        totalTokensFormatted: formatTokens(totalTok),
-        totalCost: Number(totalCost.toFixed(2)),
-        totalCostFormatted: "$" + totalCost.toFixed(2),
-        totalInput: totalIn,
-        totalOutput: totalOut,
-        totalCache: totalCache,
-        totalModels: Object.keys(mMap).length,
-        cacheHitRate: (totalIn + totalCache) > 0 ? Number(((totalCache / (totalIn + totalCache)) * 100).toFixed(1)) : 0,
-        providers,
-        allModels
-      };
-    }
-
-    const heatmap = {};
-    for (const [key, b] of Object.entries(mergedBuckets)) {
-      const [provider, rawModel, ts] = key.split("|");
-      const model = normalizeModelName(rawModel);
-      const d = new Date(ts);
-      const pad = (n) => String(n).padStart(2, "0");
-      const dayStr = !isNaN(d.getTime())
-        ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-        : ts.slice(0, 10);
-      if (!heatmap[dayStr]) heatmap[dayStr] = { tokens: 0, cost: 0 };
-      const tok = b.totals?.total_tokens || 0;
-      const inp = b.totals?.input_tokens || 0;
-      const out = b.totals?.output_tokens || 0;
-      const cache = b.totals?.cached_input_tokens || 0;
-      let cost = 0;
-      if (computeRowCost) {
-        cost = computeRowCost({ ...b.totals, model, source: provider });
-      } else {
-        cost = fallbackCost(model, inp, out, cache);
-      }
-      heatmap[dayStr].tokens += tok;
-      heatmap[dayStr].cost += cost;
-    }
-
-    return {
-      today: aggregateBuckets(todayStartIso),
-      week: aggregateBuckets(weekStartIso),
-      month: aggregateBuckets(monthStartIso),
-      all: aggregateBuckets(null),
-      heatmap,
-      source: "tokentracker-plus-live",
-      fetchedAt: Date.now()
-    };
+    return entries.length ? { entries, source: "tokentracker-plus-live", warnings: [] } : null;
   } catch (err) {
     return null;
   }
@@ -275,8 +120,35 @@ function tokenNumber(value) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+function trackerOutput(row, engine, prefix = "") {
+  const folded = ["codex", "acode", "every-code", "omo", "cline", "muse"].includes(engine);
+  return tokenNumber(row[prefix + "output_tokens"]) + (folded ? 0 : tokenNumber(row[prefix + "reasoning_output_tokens"]));
+}
+
+// These columns describe overlapping subsets, not additional token volume.
+// Split them into disjoint standard/fast/ultrafast and short/long groups.
+function trackerPricingParts(row, engine) {
+  const vector = prefix => [tokenNumber(row[prefix + "input_tokens"]), trackerOutput(row, engine, prefix),
+    tokenNumber(row[prefix + "cached_input_tokens"]),
+    tokenNumber(row[prefix + "cache_creation_input_tokens"] ?? row[prefix + "cache_write_input_tokens"])];
+  const total = vector(""), long = vector("long_context_");
+  const fast = vector("priority_"), fastLong = vector("priority_long_context_");
+  const ultra = vector("ultrafast_"), ultraLong = vector("ultrafast_long_context_");
+  const minus = (a, b) => a.map((n,i) => n - b[i]);
+  const standardLong = minus(minus(long, fastLong), ultraLong);
+  const fastShort = minus(fast, fastLong), ultraShort = minus(ultra, ultraLong);
+  const standardShort = minus(minus(minus(total, long), fastShort), ultraShort);
+  const groups = [[standardShort, undefined, false], [standardLong, undefined, true],
+    [fastShort, "fast", false], [fastLong, "fast", true], [ultraShort, "ultrafast", false], [ultraLong, "ultrafast", true]];
+  if (groups.some(([v]) => v.some(n => n < 0))) return null;
+  return groups.filter(([v]) => v.some(n => n > 0)).map(([v, serviceTier, isLong]) => ({
+    input: v[0] + v[3], output: v[1], cache: v[2], cacheWrite: v[3], serviceTier,
+    aggregated: true, contextTokens: isLong ? 272001 : undefined,
+  }));
+}
+
 function codexCounters(usage) {
-  return ["input_tokens", "output_tokens", "cached_input_tokens"].map(k => tokenNumber(usage?.[k]));
+  return ["input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens"].map(k => tokenNumber(usage?.[k]));
 }
 
 function sessionKey(engine, id) {
@@ -316,7 +188,8 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
   for (const [file, metadata] of files) {
     let id = metadata.sessionId || path.basename(file, ".jsonl");
     let model = "unknown";
-    let previous = [0, 0, 0];
+    let previous = [0, 0, 0, 0];
+    let serviceTier;
     const input = fs.createReadStream(file, { encoding: "utf8" });
     const lines = readline.createInterface({ input, crlfDelay: Infinity });
     try {
@@ -325,12 +198,19 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
         try { record = JSON.parse(line); } catch (_) { continue; } // Includes an unfinished live tail.
         if (!record || typeof record !== "object") continue;
         const payload = record.payload || {};
-        let usage, keys, counters;
+        let usage, keys, counters, cacheWriteLong = 0, requestTier, inferenceGeo;
         if (metadata.engine === "codex") {
           if (record.type === "session_meta") { id = payload.id || id; continue; }
-          if (record.type === "turn_context") { model = payload.model || model; continue; }
+          if (record.type === "turn_context") {
+            model = payload.model || model;
+            serviceTier = payload.service_tier;
+            continue;
+          }
           if (record.type === "token_usage_record" && payload.usage) {
             usage = payload.usage;
+            model = payload.model || model;
+            requestTier = payload.service_tier || usage.service_tier;
+            cacheWriteLong = tokenNumber(usage.cache_creation?.ephemeral_12h_input_tokens);
             const cumulative = payload.thread_token_usage;
             if (cumulative) previous = codexCounters(cumulative);
             keys = ["codex:response:" + (payload.response_id || JSON.stringify([id, record.timestamp, usage]))];
@@ -352,7 +232,7 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
           }
           if (!counters) continue;
           // Cached input is already included in Codex input_tokens; reasoning is in output_tokens.
-          counters = [Math.max(0, counters[0] - counters[2]), counters[1], counters[2]];
+          counters = [Math.max(0, counters[0] - counters[2]), counters[1], counters[2], counters[3]];
         } else {
           const message = record.message;
           if (message?.role !== "assistant" || !message.usage) continue;
@@ -360,7 +240,11 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
           model = message.model || "unknown";
           usage = message.usage;
           counters = [tokenNumber(usage.input_tokens) + tokenNumber(usage.cache_creation_input_tokens),
-            tokenNumber(usage.output_tokens), tokenNumber(usage.cache_read_input_tokens)];
+            tokenNumber(usage.output_tokens), tokenNumber(usage.cache_read_input_tokens),
+            tokenNumber(usage.cache_creation_input_tokens)];
+          cacheWriteLong = tokenNumber(usage.cache_creation?.ephemeral_1h_input_tokens);
+          requestTier = usage.speed || message.speed || record.speed || usage.service_tier;
+          inferenceGeo = usage.inference_geo;
           // Claude may store the same assistant usage on multiple content blocks.
           keys = ["claude:" + JSON.stringify([id, message.id || record.uuid || record.timestamp, record.requestId])];
         }
@@ -369,7 +253,8 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
         coveredSessions.add(sessionKey(metadata.engine, id));
         if (keys.some(key => seen.has(key))) continue;
         keys.forEach(key => seen.add(key));
-        entries.push({ ts, engine: metadata.engine, sessionId: id, model: normalizeModelName(model),
+        entries.push({ ts, engine: metadata.engine, sessionId: id, model: normalizeModelName(model), pricingModel: model,
+          cacheWrite: counters[3], cacheWriteLong, serviceTier: requestTier || serviceTier, inferenceGeo,
           input: counters[0], output: counters[1], cache: counters[2], total: counters[0] + counters[1] + counters[2] });
       }
     } catch (_) {
@@ -384,27 +269,6 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
 
 // ── Fallback Scanner (app.db + native session files) ─────────────────────────
 async function scanFallback(home, env) {
-  const PRICING = {
-    "gpt-5.6-luna": { in: 1.25, out: 5.0, cache: 0.3 },
-    "gpt-5.6-terra": { in: 2.5, out: 10.0, cache: 0.6 },
-    "gpt-6-luna": { in: 1.5, out: 6.0, cache: 0.35 },
-    "gpt-6-sol": { in: 2.0, out: 8.0, cache: 0.5 },
-    "gpt-6.1-sol": { in: 2.0, out: 8.0, cache: 0.5 },
-    "gpt-6.1-terra": { in: 3.0, out: 12.0, cache: 0.75 },
-    "gpt-5.4": { in: 2.5, out: 10.0, cache: 0.6 },
-    "gemini-3.8-flash": { in: 0.075, out: 0.3, cache: 0.02 },
-    "google-antigravity/gemini-3.8-flash": { in: 0.075, out: 0.3, cache: 0.02 },
-    "deepseek-v4.1-flash": { in: 0.14, out: 0.28, cache: 0.014 },
-    "kimi-k3-2": { in: 0.4, out: 0.8, cache: 0.1 },
-    "kimi-k3.1-pro": { in: 0.6, out: 1.2, cache: 0.15 },
-    "default": { in: 1.0, out: 3.0, cache: 0.25 }
-  };
-
-  function calcCost(model, inp, out, cache) {
-    const p = PRICING[model] || PRICING.default;
-    return ((inp * p.in) + (out * p.out) + (cache * p.cache)) / 1000000;
-  }
-
   let allEntries = [];
   const knownSessions = new Set();
   const indexedFiles = [];
@@ -438,12 +302,12 @@ async function scanFallback(home, env) {
               ts: Number(r.ts),
               engine: (r.engine || "other").toLowerCase(),
               sessionId: r.session_id,
-              model: normalizeModelName(r.model),
+              model: normalizeModelName(r.model), pricingModel: r.model,
               input: inp,
               output: out,
               cache: cache,
               total: inp + out + cache,
-              cost: calcCost(r.model, inp, out, cache)
+              cacheWrite: tokenNumber(r.cache_write)
             });
           }
         } catch (_) { warnings.add("旧版用量记录读取失败，已尝试读取本地会话日志。"); }
@@ -474,12 +338,12 @@ async function scanFallback(home, env) {
             ts: Number(r.ts_ms),
             engine: (r.engine || "other").toLowerCase(),
             sessionId: r.session_id,
-            model: normalizeModelName(r.model),
+            model: normalizeModelName(r.model), pricingModel: r.model,
             input: inp,
             output: out,
             cache: cache,
             total: inp + out + cache,
-            cost: calcCost(r.model, inp, out, cache)
+            cacheWrite: tokenNumber(r.cache_write)
           });
         }
       }
@@ -490,98 +354,64 @@ async function scanFallback(home, env) {
   const native = await scanNativeSessions(home, env, indexedFiles, warnings);
   // Native logs are authoritative for sessions they cover; retain legacy-only sessions.
   allEntries = allEntries.filter(entry => !native.coveredSessions.has(sessionKey(entry.engine, entry.sessionId)));
-  for (const entry of native.entries) {
-    allEntries.push({ ...entry, cost: calcCost(entry.model, entry.input, entry.output, entry.cache) });
-  }
+  allEntries.push(...native.entries);
+  return { entries: allEntries, source: native.entries.length ? "local-native-and-appdb-scan" : "local-appdb-scan", warnings: [...warnings] };
+}
 
+function aggregateUsage(scan, pricing) {
+  const allEntries = scan.entries.map(e => {
+    const parts = e.pricingParts === undefined ? [e] : e.pricingParts;
+    const costs = parts?.map(part => estimateCost(pricing, { ...part, model: e.pricingModel || e.model }));
+    const cost = !costs?.length || costs.some(value => value === null) ? null : costs.reduce((a,b) => a+b, 0);
+    return { ...e, cost };
+  });
+  const unpricedModels = [...new Set(allEntries.filter(e => e.cost === null).map(e => e.model))];
+  function empty(name) { return { name, tokens: 0, cost: 0, pricedTokens: 0, unpricedTokens: 0 }; }
+  function add(target, entry) {
+    target.tokens += entry.total;
+    target.cost += entry.cost ?? 0;
+    target[entry.cost === null ? "unpricedTokens" : "pricedTokens"] += entry.total;
+  }
+  function display(item, total) {
+    return { ...item, tokensFormatted: formatTokens(item.tokens),
+      costFormatted: formatCost(item.cost, item.unpricedTokens, item.pricedTokens),
+      percent: total > 0 ? Number((item.tokens / total * 100).toFixed(1)) : 0 };
+  }
   const now = new Date();
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const weekStart = todayStart - ((now.getDay() + 6) % 7) * 86400000;
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
 
   function aggregate(entries, startTs = 0) {
-    let filtered = startTs > 0 ? entries.filter(e => e.ts >= startTs) : entries;
-    let totalTokens = 0, totalCost = 0, totalInput = 0, totalOutput = 0, totalCache = 0;
-    const pMap = {}, mMap = {};
-
-    for (const e of filtered) {
-      totalTokens += e.total;
-      totalCost += e.cost;
-      totalInput += e.input;
-      totalOutput += e.output;
-      totalCache += e.cache;
-
-      const eng = e.engine.toUpperCase();
-      if (!pMap[eng]) pMap[eng] = { name: eng, tokens: 0, cost: 0, models: new Set(), modelsMap: {} };
-      pMap[eng].tokens += e.total;
-      pMap[eng].cost += e.cost;
-      pMap[eng].models.add(e.model);
-      if (!pMap[eng].modelsMap[e.model]) pMap[eng].modelsMap[e.model] = { tokens: 0, cost: 0 };
-      pMap[eng].modelsMap[e.model].tokens += e.total;
-      pMap[eng].modelsMap[e.model].cost += e.cost;
-
-      const m = e.model || "unknown";
-      if (!mMap[m]) mMap[m] = { name: m, tokens: 0, cost: 0 };
-      mMap[m].tokens += e.total;
-      mMap[m].cost += e.cost;
+    const total = empty("全部"), providersMap = new Map(), modelsMap = new Map();
+    let totalInput = 0, totalOutput = 0, totalCache = 0, totalCacheWrite = 0;
+    for (const e of entries) {
+      if (e.ts < startTs) continue;
+      add(total, e);
+      totalInput += e.input; totalOutput += e.output; totalCache += e.cache;
+      totalCacheWrite += e.cacheWrite || 0;
+      const engine = String(e.engine || "other").toUpperCase();
+      if (!providersMap.has(engine)) providersMap.set(engine, { ...empty(engine), models: new Map() });
+      const provider = providersMap.get(engine);
+      add(provider, e);
+      if (!provider.models.has(e.model)) provider.models.set(e.model, empty(e.model));
+      add(provider.models.get(e.model), e);
+      if (!modelsMap.has(e.model)) modelsMap.set(e.model, { ...empty(e.model), providers: new Set() });
+      const model = modelsMap.get(e.model);
+      add(model, e); model.providers.add(engine);
     }
-
-    const allModels = Object.values(mMap).map(m => ({
-      name: m.name,
-      tokens: m.tokens,
-      tokensFormatted: formatTokens(m.tokens),
-      cost: m.cost,
-      costFormatted: "$" + m.cost.toFixed(2),
-      percent: totalTokens > 0 ? Number(((m.tokens / totalTokens) * 100).toFixed(1)) : 0
-    })).sort((a, b) => b.tokens - a.tokens);
-
-    const providers = Object.values(pMap).map(p => {
-      const pModels = Object.entries(p.modelsMap).map(([mName, mData]) => ({
-        name: mName,
-        tokens: mData.tokens,
-        tokensFormatted: formatTokens(mData.tokens),
-        cost: mData.cost,
-        costFormatted: "$" + mData.cost.toFixed(2),
-        percent: p.tokens > 0 ? Number(((mData.tokens / p.tokens) * 100).toFixed(1)) : 0
-      })).sort((a, b) => b.tokens - a.tokens);
-
-      return {
-        name: p.name,
-        tokens: p.tokens,
-        tokensFormatted: formatTokens(p.tokens),
-        cost: p.cost,
-        costFormatted: "$" + p.cost.toFixed(2),
-        percent: totalTokens > 0 ? Number(((p.tokens / totalTokens) * 100).toFixed(2)) : 0,
-        modelCount: p.models.size,
-        models: pModels
-      };
-    }).sort((a, b) => b.tokens - a.tokens);
-
-    providers.unshift({
-      name: "全部",
-      isAll: true,
-      tokens: totalTokens,
-      tokensFormatted: formatTokens(totalTokens),
-      cost: totalCost,
-      costFormatted: "$" + totalCost.toFixed(2),
-      percent: 100.0,
-      modelCount: Object.keys(mMap).length,
-      models: allModels
-    });
-
-    return {
-      totalTokens,
-      totalTokensFormatted: formatTokens(totalTokens),
-      totalCost: Number(totalCost.toFixed(2)),
-      totalCostFormatted: "$" + totalCost.toFixed(2),
-      totalInput,
-      totalOutput,
-      totalCache,
-      totalModels: Object.keys(mMap).length,
-      cacheHitRate: (totalInput + totalCache) > 0 ? Number(((totalCache / (totalInput + totalCache)) * 100).toFixed(1)) : 0,
-      providers,
-      allModels
-    };
+    const allModels = [...modelsMap.values()].map(m => ({ ...display(m, total.tokens), providers: [...m.providers] }))
+      .sort((a,b) => b.tokens - a.tokens);
+    const providers = [...providersMap.values()].map(p => ({ ...display(p, total.tokens), modelCount: p.models.size,
+      models: [...p.models.values()].map(m => display(m, p.tokens)).sort((a,b) => b.tokens - a.tokens) }))
+      .sort((a,b) => b.tokens - a.tokens);
+    providers.unshift({ ...display(total, total.tokens), isAll: true, modelCount: allModels.length, models: allModels });
+    return { totalTokens: total.tokens, totalTokensFormatted: formatTokens(total.tokens),
+      totalCost: total.cost, totalCostFormatted: formatCost(total.cost, total.unpricedTokens, total.pricedTokens),
+      unpricedTokens: total.unpricedTokens, pricedTokens: total.pricedTokens,
+      totalInput, totalOutput, totalCache, totalCacheWrite, totalModels: allModels.length,
+      cacheHitRate: totalInput + totalCache > 0 ? Number((totalCache / (totalInput + totalCache) * 100).toFixed(1)) : 0,
+      providers, allModels };
   }
 
   const heatmap = {};
@@ -589,9 +419,9 @@ async function scanFallback(home, env) {
     const d = new Date(e.ts);
     const pad = (n) => String(n).padStart(2, "0");
     const dayStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-    if (!heatmap[dayStr]) heatmap[dayStr] = { tokens: 0, cost: 0 };
-    heatmap[dayStr].tokens += e.total;
-    heatmap[dayStr].cost += e.cost;
+    if (!heatmap[dayStr]) heatmap[dayStr] = empty(dayStr);
+    add(heatmap[dayStr], e);
+    heatmap[dayStr].costFormatted = formatCost(heatmap[dayStr].cost, heatmap[dayStr].unpricedTokens, heatmap[dayStr].pricedTokens);
   }
 
   return {
@@ -600,16 +430,19 @@ async function scanFallback(home, env) {
     month: aggregate(allEntries, monthStart),
     all: aggregate(allEntries, 0),
     heatmap,
-    source: native.entries.length ? "local-native-and-appdb-scan" : "local-appdb-scan",
-    warnings: [...warnings],
+    source: scan.source,
+    pricing: { ...pricing.info, unpricedModels, aggregated: allEntries.some(e => e.aggregated) },
+    warnings: scan.warnings,
     fetchedAt: Date.now()
   };
 }
 
-async function runScan({ homeDir = os.homedir(), env = process.env } = {}) {
-  const ttResult = await scanTokenTrackerBuckets(homeDir);
-  if (ttResult) return ttResult;
-  return scanFallback(homeDir, env);
+async function runScan({ homeDir = os.homedir(), env = process.env, forcePricing = false, fetchPrices, nowMs } = {}) {
+  const [pricing, scan] = await Promise.all([
+    loadPricing({ homeDir, forcePricing, fetchPrices, nowMs }),
+    (async () => await scanTokenTrackerBuckets(homeDir) || await scanFallback(homeDir, env))(),
+  ]);
+  return aggregateUsage(scan, pricing);
 }
 
 if (require.main === module) {

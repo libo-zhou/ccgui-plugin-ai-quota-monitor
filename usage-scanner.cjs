@@ -8,6 +8,1063 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const readline = require("readline");
+const { loadPricing, estimateCost, formatCost } = (() => { const module = { exports: {} };
+const fs = require("fs");
+const path = require("path");
+const https = require("https");
+const zlib = require("zlib");
+const SNAPSHOT = {
+  "verifiedAt": "2026-11-29",
+  "sources": [
+    "https://developers.openai.com/api/docs/pricing",
+    "https://platform.claude.com/docs/en/about-claude/pricing"
+  ],
+  "models": {
+    "openai/gpt-6.2-astra": {
+      "provider": "openai",
+      "cost": {
+        "input": 8,
+        "output": 40,
+        "cache_read": 0.4,
+        "cache_write": 10,
+        "tiers": [
+          {
+            "input": 16,
+            "output": 60,
+            "cache_read": 0.8,
+            "cache_write": 20,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 16,
+          "output": 60,
+          "cache_read": 0.8,
+          "cache_write": 20
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 16,
+          "output": 80,
+          "cache_read": 0.8,
+          "cache_write": 20
+        }
+      }
+    },
+    "openai/gpt-6.2-sol": {
+      "provider": "openai",
+      "cost": {
+        "input": 2,
+        "output": 10,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "tiers": [
+          {
+            "input": 4,
+            "output": 15,
+            "cache_read": 0.2,
+            "cache_write": 5,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 4,
+          "output": 15,
+          "cache_read": 0.2,
+          "cache_write": 5
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 4,
+          "output": 20,
+          "cache_read": 0.2,
+          "cache_write": 5
+        }
+      }
+    },
+    "openai/gpt-6-astra": {
+      "provider": "openai",
+      "cost": {
+        "input": 10,
+        "output": 50,
+        "cache_read": 1,
+        "cache_write": 12.5,
+        "tiers": [
+          {
+            "input": 20,
+            "output": 75,
+            "cache_read": 2,
+            "cache_write": 25,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 20,
+          "output": 75,
+          "cache_read": 2,
+          "cache_write": 25
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 20,
+          "output": 100,
+          "cache_read": 2,
+          "cache_write": 25
+        },
+        "flex": {
+          "input": 5,
+          "output": 25,
+          "cache_read": 0.5,
+          "cache_write": 6.25
+        },
+        "ultrafast": {
+          "input": 60,
+          "output": 300,
+          "cache_read": 6,
+          "cache_write": 75
+        }
+      }
+    },
+    "openai/gpt-6.1-sol": {
+      "provider": "openai",
+      "cost": {
+        "input": 2,
+        "output": 10,
+        "cache_read": 0.1,
+        "cache_write": 2.5,
+        "tiers": [
+          {
+            "input": 4,
+            "output": 15,
+            "cache_read": 0.2,
+            "cache_write": 5,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 4,
+          "output": 15,
+          "cache_read": 0.2,
+          "cache_write": 5
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 4,
+          "output": 20,
+          "cache_read": 0.2,
+          "cache_write": 5
+        },
+        "flex": {
+          "input": 1,
+          "output": 5,
+          "cache_read": 0.05,
+          "cache_write": 1.25
+        },
+        "ultrafast": {
+          "input": 12,
+          "output": 60,
+          "cache_read": 0.6,
+          "cache_write": 15
+        }
+      }
+    },
+    "openai/gpt-6.1-terra": {
+      "provider": "openai",
+      "cost": {
+        "input": 1,
+        "output": 5,
+        "cache_read": 0.05,
+        "cache_write": 1.25,
+        "tiers": [
+          {
+            "input": 2,
+            "output": 7.5,
+            "cache_read": 0.1,
+            "cache_write": 2.5,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 2,
+          "output": 7.5,
+          "cache_read": 0.1,
+          "cache_write": 2.5
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 2,
+          "output": 10,
+          "cache_read": 0.1,
+          "cache_write": 2.5
+        },
+        "flex": {
+          "input": 0.5,
+          "output": 2.5,
+          "cache_read": 0.025,
+          "cache_write": 0.625
+        }
+      }
+    },
+    "openai/gpt-6-luna": {
+      "provider": "openai",
+      "cost": {
+        "input": 0.1,
+        "output": 0.5,
+        "cache_read": 0.01,
+        "cache_write": 0.125,
+        "tiers": [
+          {
+            "input": 0.2,
+            "output": 0.75,
+            "cache_read": 0.02,
+            "cache_write": 0.25,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 0.2,
+          "output": 0.75,
+          "cache_read": 0.02,
+          "cache_write": 0.25
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 0.2,
+          "output": 1,
+          "cache_read": 0.02,
+          "cache_write": 0.25
+        },
+        "flex": {
+          "input": 0.05,
+          "output": 0.25,
+          "cache_read": 0.005,
+          "cache_write": 0.0625
+        }
+      }
+    },
+    "openai/gpt-6-sol": {
+      "provider": "openai",
+      "cost": {
+        "input": 2,
+        "output": 10,
+        "cache_read": 0.2,
+        "cache_write": 2.5,
+        "tiers": [
+          {
+            "input": 4,
+            "output": 15,
+            "cache_read": 0.4,
+            "cache_write": 5,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 4,
+          "output": 15,
+          "cache_read": 0.4,
+          "cache_write": 5
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 4,
+          "output": 20,
+          "cache_read": 0.4,
+          "cache_write": 5
+        },
+        "flex": {
+          "input": 1,
+          "output": 5,
+          "cache_read": 0.1,
+          "cache_write": 1.25
+        }
+      }
+    },
+    "openai/gpt-5.6-sol": {
+      "provider": "openai",
+      "cost": {
+        "input": 4,
+        "output": 20,
+        "cache_read": 0.4,
+        "cache_write": 5,
+        "tiers": [
+          {
+            "input": 8,
+            "output": 30,
+            "cache_read": 0.8,
+            "cache_write": 10,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 8,
+          "output": 30,
+          "cache_read": 0.8,
+          "cache_write": 10
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 8,
+          "output": 40,
+          "cache_read": 0.8,
+          "cache_write": 10
+        },
+        "flex": {
+          "input": 2,
+          "output": 10,
+          "cache_read": 0.2,
+          "cache_write": 2.5
+        }
+      }
+    },
+    "openai/gpt-5.6-terra": {
+      "provider": "openai",
+      "cost": {
+        "input": 2,
+        "output": 12,
+        "cache_read": 0.2,
+        "cache_write": 2.5,
+        "tiers": [
+          {
+            "input": 4,
+            "output": 18,
+            "cache_read": 0.4,
+            "cache_write": 5,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 4,
+          "output": 18,
+          "cache_read": 0.4,
+          "cache_write": 5
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 4,
+          "output": 24,
+          "cache_read": 0.4,
+          "cache_write": 5
+        },
+        "flex": {
+          "input": 1,
+          "output": 6,
+          "cache_read": 0.1,
+          "cache_write": 1.25
+        }
+      }
+    },
+    "openai/gpt-5.6-luna": {
+      "provider": "openai",
+      "cost": {
+        "input": 0.2,
+        "output": 1.2,
+        "cache_read": 0.02,
+        "cache_write": 0.25,
+        "tiers": [
+          {
+            "input": 0.4,
+            "output": 1.8,
+            "cache_read": 0.04,
+            "cache_write": 0.5,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 0.4,
+          "output": 1.8,
+          "cache_read": 0.04,
+          "cache_write": 0.5
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 0.4,
+          "output": 2.4,
+          "cache_read": 0.04,
+          "cache_write": 0.5
+        },
+        "flex": {
+          "input": 0.1,
+          "output": 0.6,
+          "cache_read": 0.01,
+          "cache_write": 0.125
+        }
+      }
+    },
+    "openai/gpt-5.5": {
+      "provider": "openai",
+      "cost": {
+        "input": 5,
+        "output": 30,
+        "cache_read": 0.5,
+        "tiers": [
+          {
+            "input": 10,
+            "output": 45,
+            "cache_read": 1,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 10,
+          "output": 45,
+          "cache_read": 1
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 12.5,
+          "output": 75,
+          "cache_read": 1.25
+        },
+        "flex": {
+          "input": 2.5,
+          "output": 15,
+          "cache_read": 0.25
+        }
+      }
+    },
+    "openai/gpt-5.5-pro": {
+      "provider": "openai",
+      "cost": {
+        "input": 30,
+        "output": 180,
+        "tiers": [
+          {
+            "input": 60,
+            "output": 270,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 60,
+          "output": 270
+        }
+      },
+      "modes": {}
+    },
+    "openai/gpt-5.4": {
+      "provider": "openai",
+      "cost": {
+        "input": 2.5,
+        "output": 15,
+        "cache_read": 0.25,
+        "tiers": [
+          {
+            "input": 5,
+            "output": 22.5,
+            "cache_read": 0.5,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 5,
+          "output": 22.5,
+          "cache_read": 0.5
+        }
+      },
+      "modes": {
+        "fast": {
+          "input": 5,
+          "output": 30,
+          "cache_read": 0.5
+        },
+        "flex": {
+          "input": 1.25,
+          "output": 7.5,
+          "cache_read": 0.125
+        }
+      }
+    },
+    "openai/gpt-5.4-pro": {
+      "provider": "openai",
+      "cost": {
+        "input": 30,
+        "output": 180,
+        "tiers": [
+          {
+            "input": 60,
+            "output": 270,
+            "tier": {
+              "type": "context",
+              "size": 272000
+            }
+          }
+        ],
+        "context_over_200k": {
+          "input": 60,
+          "output": 270
+        }
+      },
+      "modes": {}
+    },
+    "openai/gpt-5.4-mini": {
+      "provider": "openai",
+      "cost": {
+        "input": 0.75,
+        "output": 4.5,
+        "cache_read": 0.075
+      },
+      "modes": {
+        "fast": {
+          "input": 1.5,
+          "output": 9,
+          "cache_read": 0.15
+        },
+        "flex": {
+          "input": 0.375,
+          "output": 2.25,
+          "cache_read": 0.0375
+        }
+      }
+    },
+    "openai/gpt-5.4-nano": {
+      "provider": "openai",
+      "cost": {
+        "input": 0.2,
+        "output": 1.25,
+        "cache_read": 0.02
+      },
+      "modes": {
+        "flex": {
+          "input": 0.1,
+          "output": 0.625,
+          "cache_read": 0.01
+        }
+      }
+    },
+    "openai/gpt-5.3-codex": {
+      "provider": "openai",
+      "cost": {
+        "input": 1.75,
+        "output": 14,
+        "cache_read": 0.175
+      },
+      "modes": {
+        "fast": {
+          "input": 3.5,
+          "output": 28,
+          "cache_read": 0.35
+        }
+      }
+    },
+    "openai/gpt-5.2": {
+      "provider": "openai",
+      "cost": {
+        "input": 1.75,
+        "output": 14,
+        "cache_read": 0.175
+      },
+      "modes": {
+        "fast": {
+          "input": 3.5,
+          "output": 28,
+          "cache_read": 0.35
+        },
+        "flex": {
+          "input": 0.875,
+          "output": 7,
+          "cache_read": 0.0875
+        }
+      }
+    },
+    "openai/gpt-5.1": {
+      "provider": "openai",
+      "cost": {
+        "input": 1.25,
+        "output": 10,
+        "cache_read": 0.125
+      },
+      "modes": {
+        "fast": {
+          "input": 2.5,
+          "output": 20,
+          "cache_read": 0.25
+        },
+        "flex": {
+          "input": 0.625,
+          "output": 5,
+          "cache_read": 0.0625
+        }
+      }
+    },
+    "anthropic/claude-fable-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 10,
+        "output": 50,
+        "cache_read": 1,
+        "cache_write": 12.5
+      },
+      "modes": {}
+    },
+    "anthropic/claude-sonnet-4-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 3,
+        "output": 15,
+        "cache_read": 0.3,
+        "cache_write": 3.75
+      },
+      "modes": {}
+    },
+    "anthropic/claude-opus-4-8": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 5,
+        "output": 25,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "modes": {
+        "fast": {
+          "input": 10,
+          "output": 50,
+          "cache_read": 1,
+          "cache_write": 12.5
+        }
+      }
+    },
+    "anthropic/claude-opus-4-5-20251101": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 5,
+        "output": 25,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "modes": {}
+    },
+    "anthropic/claude-opus-4-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 5,
+        "output": 25,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "modes": {}
+    },
+    "anthropic/claude-fable-5-1": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 10,
+        "output": 50,
+        "cache_read": 0.25,
+        "cache_write": 12.5
+      },
+      "modes": {}
+    },
+    "anthropic/claude-fable-5-2": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 8,
+        "output": 40,
+        "cache_read": 0.2,
+        "cache_write": 10
+      },
+      "modes": {
+        "fast": {
+          "input": 16,
+          "output": 80,
+          "cache_read": 0.4,
+          "cache_write": 20
+        }
+      }
+    },
+    "anthropic/claude-haiku-4-5-20251001": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 1,
+        "output": 5,
+        "cache_read": 0.1,
+        "cache_write": 1.25
+      },
+      "modes": {}
+    },
+    "anthropic/claude-sonnet-4-6": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 3,
+        "output": 15,
+        "cache_read": 0.3,
+        "cache_write": 3.75
+      },
+      "modes": {}
+    },
+    "anthropic/claude-haiku-4-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 1,
+        "output": 5,
+        "cache_read": 0.1,
+        "cache_write": 1.25
+      },
+      "modes": {}
+    },
+    "anthropic/claude-opus-4-6": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 5,
+        "output": 25,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "modes": {}
+    },
+    "anthropic/claude-sonnet-5-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 2,
+        "output": 10,
+        "cache_read": 0.1,
+        "cache_write": 2.5
+      },
+      "modes": {}
+    },
+    "anthropic/claude-opus-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 5,
+        "output": 25,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "modes": {
+        "fast": {
+          "input": 10,
+          "output": 50,
+          "cache_read": 1,
+          "cache_write": 12.5
+        }
+      }
+    },
+    "anthropic/claude-opus-5-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 4,
+        "output": 20,
+        "cache_read": 0.2,
+        "cache_write": 5
+      },
+      "modes": {
+        "fast": {
+          "input": 8,
+          "output": 40,
+          "cache_read": 0.4,
+          "cache_write": 10
+        }
+      }
+    },
+    "anthropic/claude-haiku-5-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 0.1,
+        "output": 0.5,
+        "cache_read": 0.01,
+        "cache_write": 0.125,
+        "tiers": [
+          {
+            "input": 0.5,
+            "output": 2.5,
+            "cache_read": 0.05,
+            "cache_write": 0.625,
+            "tier": {
+              "type": "context",
+              "size": 100000
+            }
+          }
+        ]
+      },
+      "modes": {}
+    },
+    "anthropic/claude-opus-4-7": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 5,
+        "output": 25,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "modes": {}
+    },
+    "anthropic/claude-sonnet-4-5-20250929": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 3,
+        "output": 15,
+        "cache_read": 0.3,
+        "cache_write": 3.75
+      },
+      "modes": {}
+    },
+    "anthropic/claude-sonnet-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 2,
+        "output": 10,
+        "cache_read": 0.2,
+        "cache_write": 2.5
+      },
+      "modes": {}
+    },
+    "anthropic/claude-mythos-5-2": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 8,
+        "output": 40,
+        "cache_read": 0.2,
+        "cache_write": 10
+      },
+      "modes": {
+        "fast": {
+          "input": 16,
+          "output": 80,
+          "cache_read": 0.4,
+          "cache_write": 20
+        }
+      }
+    },
+    "anthropic/claude-mythos-5-1": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 10,
+        "output": 50,
+        "cache_read": 0.25,
+        "cache_write": 12.5
+      },
+      "modes": {}
+    },
+    "anthropic/claude-mythos-5": {
+      "provider": "anthropic",
+      "cost": {
+        "input": 10,
+        "output": 50,
+        "cache_read": 1,
+        "cache_write": 12.5
+      },
+      "modes": {}
+    }
+  }
+}
+;
+const PRICE_URL = "https://models.dev/api.json";
+const CACHE_TTL = 24 * 60 * 60 * 1000;
+const PROVIDERS = ["openai", "anthropic", "google", "deepseek", "zai", "zhipuai", "moonshotai", "xai", "minimax", "mistral"];
+const validRate = n => typeof n === "number" && Number.isFinite(n) && n >= 0;
+
+function cleanCost(value) {
+  if (!value || !validRate(value.input) || !validRate(value.output)) return null;
+  const result = { input: value.input, output: value.output };
+  for (const key of ["cache_read", "cache_write"]) if (validRate(value[key])) result[key] = value[key];
+  const tiers = (Array.isArray(value.tiers) ? value.tiers : []).flatMap(t => {
+    const cost = cleanCost({ ...t, tiers: [] });
+    return cost && t.tier?.type === "context" && validRate(t.tier.size)
+      ? [{ ...cost, tier: { type: "context", size: t.tier.size } }] : [];
+  });
+  if (tiers.length) result.tiers = tiers.sort((a, b) => a.tier.size - b.tier.size);
+  return result;
+}
+
+function parseCatalog(data) {
+  const models = {};
+  for (const provider of PROVIDERS) {
+    for (const [id, model] of Object.entries(data?.[provider]?.models || {})) {
+      const cost = cleanCost(model.cost);
+      if (!cost) continue;
+      const modes = {};
+      for (const [mode, detail] of Object.entries(model.experimental?.modes || {})) {
+        const modeCost = cleanCost(detail.cost);
+        if (modeCost) modes[mode] = modeCost;
+      }
+      models[provider + "/" + id] = { provider, cost, modes };
+    }
+  }
+  // Reject an error page, empty catalog or incompatible schema before replacing a good cache.
+  if (!Object.keys(models).some(k => k.startsWith("openai/")) ||
+      !Object.keys(models).some(k => k.startsWith("anthropic/"))) throw new Error("Invalid pricing catalog");
+  return models;
+}
+
+function downloadCatalog() {
+  return new Promise((resolve, reject) => {
+    const request = https.get(PRICE_URL, { headers: { "User-Agent": "CCGUI-ai-quota-monitor/0.7.3", Accept: "application/json", "Accept-Encoding": "gzip" } }, response => {
+      if (response.statusCode !== 200) { response.resume(); reject(new Error("Price HTTP " + response.statusCode)); return; }
+      const body = response.headers["content-encoding"] === "gzip" ? response.pipe(zlib.createGunzip()) : response;
+      const chunks = [];
+      let length = 0;
+      body.on("data", chunk => {
+        length += chunk.length;
+        if (length > 16 * 1024 * 1024) request.destroy(new Error("Pricing response too large"));
+        else chunks.push(chunk);
+      });
+      response.on("error", reject);
+      body.on("error", reject);
+      body.on("end", () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch (err) { reject(err); }
+      });
+    });
+    const deadline = setTimeout(() => request.destroy(new Error("Pricing request timed out")), 12000);
+    request.on("close", () => clearTimeout(deadline));
+    request.on("error", reject);
+  });
+}
+
+async function loadPricing({ homeDir, forcePricing = false, fetchPrices = downloadCatalog, nowMs = Date.now() }) {
+  const file = path.join(homeDir, ".ccgui-next", "plugin-data", "ai-quota-monitor", "pricing-v1.json");
+  let cached, catalog, syncFailed = false, cacheWriteFailed = false;
+  try {
+    cached = JSON.parse(fs.readFileSync(file, "utf8"));
+    catalog = parseCatalog(cached.data);
+    if (!Number.isFinite(cached.fetchedAt) || cached.fetchedAt > nowMs) throw new Error("Invalid cache date");
+  } catch (_) { cached = null; catalog = null; }
+  if (forcePricing || !cached || nowMs - cached.fetchedAt >= CACHE_TTL) {
+    try {
+      const data = await fetchPrices();
+      catalog = parseCatalog(data);
+      cached = { fetchedAt: nowMs, data };
+      const temporary = file + "." + process.pid + ".tmp";
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(temporary, JSON.stringify(cached), { mode: 0o600 });
+        fs.renameSync(temporary, file);
+      } catch (_) {
+        cacheWriteFailed = true;
+        try { fs.unlinkSync(temporary); } catch (_) {}
+      }
+    } catch (_) { syncFailed = true; }
+  }
+  return {
+    models: { ...SNAPSHOT.models, ...(catalog || {}) },
+    nowMs,
+    info: {
+      source: catalog ? "models.dev" : "bundled-official-snapshot",
+      fetchedAt: cached?.fetchedAt || null,
+      verifiedAt: SNAPSHOT.verifiedAt,
+      syncFailed,
+      cacheWriteFailed,
+      notice: syncFailed ? (catalog ? "价格同步失败，暂用上次缓存。" : "价格同步失败，暂用已核验的内置价格。")
+        : cacheWriteFailed ? "价格已同步，但缓存保存失败。" : "价格已同步，每 24 小时自动更新；手动刷新会立即同步。",
+    },
+  };
+}
+
+function resolvePrice(pricing, model) {
+  const id = String(model || "").trim().toLowerCase();
+  if (pricing.models[id]) return pricing.models[id];
+  const bare = id.slice(id.lastIndexOf("/") + 1);
+  const candidates = [bare, bare.replace(/-\d{8}$|-\d{4}-\d{2}-\d{2}$/, "")];
+  if (!pricing.aliases) {
+    pricing.aliases = new Map();
+    for (const [key, value] of Object.entries(pricing.models)) {
+      const alias = key.slice(key.indexOf("/") + 1);
+      pricing.aliases.set(alias, pricing.aliases.has(alias) ? null : value);
+    }
+  }
+  for (const candidate of candidates) {
+    if (pricing.aliases.has(candidate)) return pricing.aliases.get(candidate);
+  }
+  return null;
+}
+
+function estimateCost(pricing, entry) {
+  const model = resolvePrice(pricing, entry.model);
+  if (!model) return null;
+  let rates = model.cost;
+  // Hourly buckets do not retain per-request context sizes, so use base rates for them.
+  if (!entry.aggregated || entry.contextTokens) {
+    const context = entry.contextTokens || entry.input + entry.cache;
+    for (const tier of rates.tiers || []) if (context > tier.tier.size) rates = tier;
+  }
+  const service = model.provider === "openai" && entry.serviceTier === "priority" ? "fast" : entry.serviceTier;
+  if (service && !["default", "auto", "standard"].includes(service)) {
+    // OpenAI publishes no fast price for these older models above 272K input.
+    if (service === "fast" && /(?:^|\/)gpt-5\.[45]$/.test(entry.model) &&
+        (entry.contextTokens || (!entry.aggregated && entry.input + entry.cache)) > 272000) return null;
+    if (service === "ultrafast" && /(?:^|\/)gpt-6\.2-(astra|sol)$/.test(entry.model)) {
+      const multiplier = (pricing.nowMs ?? Date.now()) < Date.parse("2027-03-01T08:00:00Z") ? 3 : 6;
+      rates = Object.fromEntries(Object.entries(rates).filter(([k]) => k !== "tiers").map(([k,v]) => [k, typeof v === "number" ? v * multiplier : v]));
+    } else {
+      const mode = model.modes?.[service];
+      if (!mode) return null;
+      // Preserve the documented long-context multiplier when a mode only supplies base rates.
+      rates = Object.fromEntries(["input", "output", "cache_read", "cache_write"].map(key => [key,
+        validRate(mode[key]) && validRate(rates[key]) && model.cost[key] > 0
+          ? mode[key] * rates[key] / model.cost[key] : mode[key]]));
+    }
+  }
+  const write = entry.cacheWrite || 0, longWrite = entry.cacheWriteLong || 0;
+  if (longWrite > write || write > entry.input) return null;
+  const components = [[Math.max(0, entry.input - write), rates.input], [entry.output, rates.output],
+    [entry.cache, rates.cache_read], [Math.max(0, write - longWrite), rates.cache_write]];
+  // Anthropic 1h = 2x base input; OpenAI 12h = 2x its 30m write rate.
+  components.push([longWrite, model.provider === "anthropic" ? rates.input * 2
+    : model.provider === "openai" && validRate(rates.cache_write) ? rates.cache_write * 2 : undefined]);
+  let cost = 0;
+  for (const [tokens, rate] of components) {
+    if (!tokens) continue;
+    if (!validRate(rate)) return null;
+    cost += tokens * rate / 1e6;
+  }
+  return model.provider === "anthropic" && entry.inferenceGeo === "us" ? cost * 1.1 : cost;
+}
+
+function formatCost(cost, unpricedTokens = 0, pricedTokens = 0) {
+  if (unpricedTokens > 0 && !pricedTokens) return "未定价";
+  return (unpricedTokens > 0 ? "≥" : "") + "$" + cost.toFixed(2);
+}
+
+module.exports = { loadPricing, estimateCost, formatCost, parseCatalog, resolvePrice };
+
+return module.exports; })();
 
 function normalizeModelName(m) {
   const name = String(m || "unknown").trim();
@@ -92,179 +1149,23 @@ async function scanTokenTrackerBuckets(home) {
     const buckets = core.hourly?.buckets;
     if (!buckets || typeof buckets !== "object" || !Object.keys(buckets).length) return null;
 
-    // Load TokenTracker official computeRowCost
-    let computeRowCost = null;
-    try {
-      const pMod = require(path.join(home, ".tokentracker", "tracker", "app", "src", "lib", "pricing"));
-      if (typeof pMod.computeRowCost === "function") {
-        computeRowCost = pMod.computeRowCost;
-        if (typeof pMod.ensurePricingLoaded === "function") {
-          await pMod.ensurePricingLoaded();
-        }
-      }
-    } catch (_) {}
-
-    const pricingFile = path.join(home, ".tokentracker", "cache", "pricing.json");
-    const pricing = fs.existsSync(pricingFile) ? JSON.parse(fs.readFileSync(pricingFile, "utf8")) : {};
-
-    function fallbackCost(model, inp, out, cache) {
-      const m = String(model || "").toLowerCase();
-      let p = pricing[m];
-      if (!p) {
-        for (const [k, v] of Object.entries(pricing)) {
-          if (k.toLowerCase() === m || k.toLowerCase().endsWith("/" + m)) { p = v; break; }
-        }
-      }
-      p = p || { input_cost_per_token: 1.5e-6, output_cost_per_token: 5e-6, cache_read_input_token_cost: 0.3e-6 };
-      return (inp * (p.input_cost_per_token || 1.5e-6)) +
-             (out * (p.output_cost_per_token || 5e-6)) +
-             (cache * (p.cache_read_input_token_cost || (p.input_cost_per_token ? p.input_cost_per_token * 0.1 : 0.3e-6)));
+    const entries = [];
+    for (const [key, bucket] of Object.entries(buckets)) {
+      const [engine, model, timestamp] = key.split("|");
+      const t = bucket.totals || {};
+      const ts = Date.parse(timestamp);
+      if (!Number.isFinite(ts)) continue;
+      // TokenTracker excludes both cache reads and writes from input_tokens.
+      const parts = trackerPricingParts(t, engine);
+      const cacheWrite = tokenNumber(t.cache_creation_input_tokens ?? t.cache_write_input_tokens);
+      const input = tokenNumber(t.input_tokens) + cacheWrite;
+      const output = trackerOutput(t, engine);
+      const cache = tokenNumber(t.cached_input_tokens);
+      entries.push({ ts, engine: engine || "other", model: normalizeModelName(model), pricingModel: model,
+        input, output, cache, cacheWrite, aggregated: true, pricingParts: parts,
+        total: tokenNumber(t.total_tokens) || input + output + cache });
     }
-
-    const mergedBuckets = { ...buckets };
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const todayStartIso = new Date(todayStart).toISOString();
-    const weekStartIso = new Date(todayStart - ((now.getDay() + 6) % 7) * 86400000).toISOString();
-    const monthStartIso = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-
-    function aggregateBuckets(startIso) {
-      let totalTok = 0, totalCost = 0, totalIn = 0, totalOut = 0, totalCache = 0;
-      const pMap = {}, mMap = {};
-
-      for (const [key, b] of Object.entries(mergedBuckets)) {
-        const [provider, rawModel, ts] = key.split("|");
-        const model = normalizeModelName(rawModel);
-        if (!startIso || ts >= startIso) {
-          const t = b.totals || {};
-          const tok = t.total_tokens || 0;
-          const inp = t.input_tokens || 0;
-          const out = t.output_tokens || 0;
-          const cache = t.cached_input_tokens || 0;
-
-          let cost = 0;
-          if (computeRowCost) {
-            cost = computeRowCost({ ...t, model, source: provider });
-          } else {
-            cost = fallbackCost(model, inp, out, cache);
-          }
-
-          totalTok += tok;
-          totalCost += cost;
-          totalIn += inp;
-          totalOut += out;
-          totalCache += cache;
-
-          const pKey = String(provider || "OTHER").toUpperCase();
-          if (!pMap[pKey]) pMap[pKey] = { name: pKey, tokens: 0, cost: 0, models: new Set(), modelsMap: {} };
-          pMap[pKey].tokens += tok;
-          pMap[pKey].cost += cost;
-          pMap[pKey].models.add(model);
-          if (!pMap[pKey].modelsMap[model]) pMap[pKey].modelsMap[model] = { tokens: 0, cost: 0 };
-          pMap[pKey].modelsMap[model].tokens += tok;
-          pMap[pKey].modelsMap[model].cost += cost;
-
-          const mKey = String(model || "unknown");
-          if (!mMap[mKey]) mMap[mKey] = { name: mKey, tokens: 0, cost: 0, providers: new Set() };
-          mMap[mKey].tokens += tok;
-          mMap[mKey].cost += cost;
-          mMap[mKey].providers.add(pKey);
-        }
-      }
-
-      const allModels = Object.values(mMap).map(m => ({
-        name: m.name,
-        tokens: m.tokens,
-        tokensFormatted: formatTokens(m.tokens),
-        cost: m.cost,
-        costFormatted: "$" + m.cost.toFixed(2),
-        percent: totalTok > 0 ? Number(((m.tokens / totalTok) * 100).toFixed(1)) : 0,
-        providers: [...m.providers]
-      })).sort((a, b) => b.tokens - a.tokens);
-
-      const providers = Object.values(pMap).map(p => {
-        const pModels = Object.entries(p.modelsMap).map(([mName, mData]) => ({
-          name: mName,
-          tokens: mData.tokens,
-          tokensFormatted: formatTokens(mData.tokens),
-          cost: mData.cost,
-          costFormatted: "$" + mData.cost.toFixed(2),
-          percent: p.tokens > 0 ? Number(((mData.tokens / p.tokens) * 100).toFixed(1)) : 0
-        })).sort((a, b) => b.tokens - a.tokens);
-
-        return {
-          name: p.name,
-          tokens: p.tokens,
-          tokensFormatted: formatTokens(p.tokens),
-          cost: p.cost,
-          costFormatted: "$" + p.cost.toFixed(2),
-          percent: totalTok > 0 ? Number(((p.tokens / totalTok) * 100).toFixed(2)) : 0,
-          modelCount: p.models.size,
-          models: pModels
-        };
-      }).sort((a, b) => b.tokens - a.tokens);
-
-      // 全部汇总卡片
-      providers.unshift({
-        name: "全部",
-        isAll: true,
-        tokens: totalTok,
-        tokensFormatted: formatTokens(totalTok),
-        cost: totalCost,
-        costFormatted: "$" + totalCost.toFixed(2),
-        percent: 100.0,
-        modelCount: Object.keys(mMap).length,
-        models: allModels
-      });
-
-      return {
-        totalTokens: totalTok,
-        totalTokensFormatted: formatTokens(totalTok),
-        totalCost: Number(totalCost.toFixed(2)),
-        totalCostFormatted: "$" + totalCost.toFixed(2),
-        totalInput: totalIn,
-        totalOutput: totalOut,
-        totalCache: totalCache,
-        totalModels: Object.keys(mMap).length,
-        cacheHitRate: (totalIn + totalCache) > 0 ? Number(((totalCache / (totalIn + totalCache)) * 100).toFixed(1)) : 0,
-        providers,
-        allModels
-      };
-    }
-
-    const heatmap = {};
-    for (const [key, b] of Object.entries(mergedBuckets)) {
-      const [provider, rawModel, ts] = key.split("|");
-      const model = normalizeModelName(rawModel);
-      const d = new Date(ts);
-      const pad = (n) => String(n).padStart(2, "0");
-      const dayStr = !isNaN(d.getTime())
-        ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-        : ts.slice(0, 10);
-      if (!heatmap[dayStr]) heatmap[dayStr] = { tokens: 0, cost: 0 };
-      const tok = b.totals?.total_tokens || 0;
-      const inp = b.totals?.input_tokens || 0;
-      const out = b.totals?.output_tokens || 0;
-      const cache = b.totals?.cached_input_tokens || 0;
-      let cost = 0;
-      if (computeRowCost) {
-        cost = computeRowCost({ ...b.totals, model, source: provider });
-      } else {
-        cost = fallbackCost(model, inp, out, cache);
-      }
-      heatmap[dayStr].tokens += tok;
-      heatmap[dayStr].cost += cost;
-    }
-
-    return {
-      today: aggregateBuckets(todayStartIso),
-      week: aggregateBuckets(weekStartIso),
-      month: aggregateBuckets(monthStartIso),
-      all: aggregateBuckets(null),
-      heatmap,
-      source: "tokentracker-plus-live",
-      fetchedAt: Date.now()
-    };
+    return entries.length ? { entries, source: "tokentracker-plus-live", warnings: [] } : null;
   } catch (err) {
     return null;
   }
@@ -275,8 +1176,35 @@ function tokenNumber(value) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+function trackerOutput(row, engine, prefix = "") {
+  const folded = ["codex", "acode", "every-code", "omo", "cline", "muse"].includes(engine);
+  return tokenNumber(row[prefix + "output_tokens"]) + (folded ? 0 : tokenNumber(row[prefix + "reasoning_output_tokens"]));
+}
+
+// These columns describe overlapping subsets, not additional token volume.
+// Split them into disjoint standard/fast/ultrafast and short/long groups.
+function trackerPricingParts(row, engine) {
+  const vector = prefix => [tokenNumber(row[prefix + "input_tokens"]), trackerOutput(row, engine, prefix),
+    tokenNumber(row[prefix + "cached_input_tokens"]),
+    tokenNumber(row[prefix + "cache_creation_input_tokens"] ?? row[prefix + "cache_write_input_tokens"])];
+  const total = vector(""), long = vector("long_context_");
+  const fast = vector("priority_"), fastLong = vector("priority_long_context_");
+  const ultra = vector("ultrafast_"), ultraLong = vector("ultrafast_long_context_");
+  const minus = (a, b) => a.map((n,i) => n - b[i]);
+  const standardLong = minus(minus(long, fastLong), ultraLong);
+  const fastShort = minus(fast, fastLong), ultraShort = minus(ultra, ultraLong);
+  const standardShort = minus(minus(minus(total, long), fastShort), ultraShort);
+  const groups = [[standardShort, undefined, false], [standardLong, undefined, true],
+    [fastShort, "fast", false], [fastLong, "fast", true], [ultraShort, "ultrafast", false], [ultraLong, "ultrafast", true]];
+  if (groups.some(([v]) => v.some(n => n < 0))) return null;
+  return groups.filter(([v]) => v.some(n => n > 0)).map(([v, serviceTier, isLong]) => ({
+    input: v[0] + v[3], output: v[1], cache: v[2], cacheWrite: v[3], serviceTier,
+    aggregated: true, contextTokens: isLong ? 272001 : undefined,
+  }));
+}
+
 function codexCounters(usage) {
-  return ["input_tokens", "output_tokens", "cached_input_tokens"].map(k => tokenNumber(usage?.[k]));
+  return ["input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens"].map(k => tokenNumber(usage?.[k]));
 }
 
 function sessionKey(engine, id) {
@@ -316,7 +1244,8 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
   for (const [file, metadata] of files) {
     let id = metadata.sessionId || path.basename(file, ".jsonl");
     let model = "unknown";
-    let previous = [0, 0, 0];
+    let previous = [0, 0, 0, 0];
+    let serviceTier;
     const input = fs.createReadStream(file, { encoding: "utf8" });
     const lines = readline.createInterface({ input, crlfDelay: Infinity });
     try {
@@ -325,12 +1254,19 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
         try { record = JSON.parse(line); } catch (_) { continue; } // Includes an unfinished live tail.
         if (!record || typeof record !== "object") continue;
         const payload = record.payload || {};
-        let usage, keys, counters;
+        let usage, keys, counters, cacheWriteLong = 0, requestTier, inferenceGeo;
         if (metadata.engine === "codex") {
           if (record.type === "session_meta") { id = payload.id || id; continue; }
-          if (record.type === "turn_context") { model = payload.model || model; continue; }
+          if (record.type === "turn_context") {
+            model = payload.model || model;
+            serviceTier = payload.service_tier;
+            continue;
+          }
           if (record.type === "token_usage_record" && payload.usage) {
             usage = payload.usage;
+            model = payload.model || model;
+            requestTier = payload.service_tier || usage.service_tier;
+            cacheWriteLong = tokenNumber(usage.cache_creation?.ephemeral_12h_input_tokens);
             const cumulative = payload.thread_token_usage;
             if (cumulative) previous = codexCounters(cumulative);
             keys = ["codex:response:" + (payload.response_id || JSON.stringify([id, record.timestamp, usage]))];
@@ -352,7 +1288,7 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
           }
           if (!counters) continue;
           // Cached input is already included in Codex input_tokens; reasoning is in output_tokens.
-          counters = [Math.max(0, counters[0] - counters[2]), counters[1], counters[2]];
+          counters = [Math.max(0, counters[0] - counters[2]), counters[1], counters[2], counters[3]];
         } else {
           const message = record.message;
           if (message?.role !== "assistant" || !message.usage) continue;
@@ -360,7 +1296,11 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
           model = message.model || "unknown";
           usage = message.usage;
           counters = [tokenNumber(usage.input_tokens) + tokenNumber(usage.cache_creation_input_tokens),
-            tokenNumber(usage.output_tokens), tokenNumber(usage.cache_read_input_tokens)];
+            tokenNumber(usage.output_tokens), tokenNumber(usage.cache_read_input_tokens),
+            tokenNumber(usage.cache_creation_input_tokens)];
+          cacheWriteLong = tokenNumber(usage.cache_creation?.ephemeral_1h_input_tokens);
+          requestTier = usage.speed || message.speed || record.speed || usage.service_tier;
+          inferenceGeo = usage.inference_geo;
           // Claude may store the same assistant usage on multiple content blocks.
           keys = ["claude:" + JSON.stringify([id, message.id || record.uuid || record.timestamp, record.requestId])];
         }
@@ -369,7 +1309,8 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
         coveredSessions.add(sessionKey(metadata.engine, id));
         if (keys.some(key => seen.has(key))) continue;
         keys.forEach(key => seen.add(key));
-        entries.push({ ts, engine: metadata.engine, sessionId: id, model: normalizeModelName(model),
+        entries.push({ ts, engine: metadata.engine, sessionId: id, model: normalizeModelName(model), pricingModel: model,
+          cacheWrite: counters[3], cacheWriteLong, serviceTier: requestTier || serviceTier, inferenceGeo,
           input: counters[0], output: counters[1], cache: counters[2], total: counters[0] + counters[1] + counters[2] });
       }
     } catch (_) {
@@ -384,27 +1325,6 @@ async function scanNativeSessions(home, env, indexedFiles, warnings) {
 
 // ── Fallback Scanner (app.db + native session files) ─────────────────────────
 async function scanFallback(home, env) {
-  const PRICING = {
-    "gpt-5.6-luna": { in: 1.25, out: 5.0, cache: 0.3 },
-    "gpt-5.6-terra": { in: 2.5, out: 10.0, cache: 0.6 },
-    "gpt-6-luna": { in: 1.5, out: 6.0, cache: 0.35 },
-    "gpt-6-sol": { in: 2.0, out: 8.0, cache: 0.5 },
-    "gpt-6.1-sol": { in: 2.0, out: 8.0, cache: 0.5 },
-    "gpt-6.1-terra": { in: 3.0, out: 12.0, cache: 0.75 },
-    "gpt-5.4": { in: 2.5, out: 10.0, cache: 0.6 },
-    "gemini-3.8-flash": { in: 0.075, out: 0.3, cache: 0.02 },
-    "google-antigravity/gemini-3.8-flash": { in: 0.075, out: 0.3, cache: 0.02 },
-    "deepseek-v4.1-flash": { in: 0.14, out: 0.28, cache: 0.014 },
-    "kimi-k3-2": { in: 0.4, out: 0.8, cache: 0.1 },
-    "kimi-k3.1-pro": { in: 0.6, out: 1.2, cache: 0.15 },
-    "default": { in: 1.0, out: 3.0, cache: 0.25 }
-  };
-
-  function calcCost(model, inp, out, cache) {
-    const p = PRICING[model] || PRICING.default;
-    return ((inp * p.in) + (out * p.out) + (cache * p.cache)) / 1000000;
-  }
-
   let allEntries = [];
   const knownSessions = new Set();
   const indexedFiles = [];
@@ -438,12 +1358,12 @@ async function scanFallback(home, env) {
               ts: Number(r.ts),
               engine: (r.engine || "other").toLowerCase(),
               sessionId: r.session_id,
-              model: normalizeModelName(r.model),
+              model: normalizeModelName(r.model), pricingModel: r.model,
               input: inp,
               output: out,
               cache: cache,
               total: inp + out + cache,
-              cost: calcCost(r.model, inp, out, cache)
+              cacheWrite: tokenNumber(r.cache_write)
             });
           }
         } catch (_) { warnings.add("旧版用量记录读取失败，已尝试读取本地会话日志。"); }
@@ -474,12 +1394,12 @@ async function scanFallback(home, env) {
             ts: Number(r.ts_ms),
             engine: (r.engine || "other").toLowerCase(),
             sessionId: r.session_id,
-            model: normalizeModelName(r.model),
+            model: normalizeModelName(r.model), pricingModel: r.model,
             input: inp,
             output: out,
             cache: cache,
             total: inp + out + cache,
-            cost: calcCost(r.model, inp, out, cache)
+            cacheWrite: tokenNumber(r.cache_write)
           });
         }
       }
@@ -490,98 +1410,64 @@ async function scanFallback(home, env) {
   const native = await scanNativeSessions(home, env, indexedFiles, warnings);
   // Native logs are authoritative for sessions they cover; retain legacy-only sessions.
   allEntries = allEntries.filter(entry => !native.coveredSessions.has(sessionKey(entry.engine, entry.sessionId)));
-  for (const entry of native.entries) {
-    allEntries.push({ ...entry, cost: calcCost(entry.model, entry.input, entry.output, entry.cache) });
-  }
+  allEntries.push(...native.entries);
+  return { entries: allEntries, source: native.entries.length ? "local-native-and-appdb-scan" : "local-appdb-scan", warnings: [...warnings] };
+}
 
+function aggregateUsage(scan, pricing) {
+  const allEntries = scan.entries.map(e => {
+    const parts = e.pricingParts === undefined ? [e] : e.pricingParts;
+    const costs = parts?.map(part => estimateCost(pricing, { ...part, model: e.pricingModel || e.model }));
+    const cost = !costs?.length || costs.some(value => value === null) ? null : costs.reduce((a,b) => a+b, 0);
+    return { ...e, cost };
+  });
+  const unpricedModels = [...new Set(allEntries.filter(e => e.cost === null).map(e => e.model))];
+  function empty(name) { return { name, tokens: 0, cost: 0, pricedTokens: 0, unpricedTokens: 0 }; }
+  function add(target, entry) {
+    target.tokens += entry.total;
+    target.cost += entry.cost ?? 0;
+    target[entry.cost === null ? "unpricedTokens" : "pricedTokens"] += entry.total;
+  }
+  function display(item, total) {
+    return { ...item, tokensFormatted: formatTokens(item.tokens),
+      costFormatted: formatCost(item.cost, item.unpricedTokens, item.pricedTokens),
+      percent: total > 0 ? Number((item.tokens / total * 100).toFixed(1)) : 0 };
+  }
   const now = new Date();
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const weekStart = todayStart - ((now.getDay() + 6) % 7) * 86400000;
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
 
   function aggregate(entries, startTs = 0) {
-    let filtered = startTs > 0 ? entries.filter(e => e.ts >= startTs) : entries;
-    let totalTokens = 0, totalCost = 0, totalInput = 0, totalOutput = 0, totalCache = 0;
-    const pMap = {}, mMap = {};
-
-    for (const e of filtered) {
-      totalTokens += e.total;
-      totalCost += e.cost;
-      totalInput += e.input;
-      totalOutput += e.output;
-      totalCache += e.cache;
-
-      const eng = e.engine.toUpperCase();
-      if (!pMap[eng]) pMap[eng] = { name: eng, tokens: 0, cost: 0, models: new Set(), modelsMap: {} };
-      pMap[eng].tokens += e.total;
-      pMap[eng].cost += e.cost;
-      pMap[eng].models.add(e.model);
-      if (!pMap[eng].modelsMap[e.model]) pMap[eng].modelsMap[e.model] = { tokens: 0, cost: 0 };
-      pMap[eng].modelsMap[e.model].tokens += e.total;
-      pMap[eng].modelsMap[e.model].cost += e.cost;
-
-      const m = e.model || "unknown";
-      if (!mMap[m]) mMap[m] = { name: m, tokens: 0, cost: 0 };
-      mMap[m].tokens += e.total;
-      mMap[m].cost += e.cost;
+    const total = empty("全部"), providersMap = new Map(), modelsMap = new Map();
+    let totalInput = 0, totalOutput = 0, totalCache = 0, totalCacheWrite = 0;
+    for (const e of entries) {
+      if (e.ts < startTs) continue;
+      add(total, e);
+      totalInput += e.input; totalOutput += e.output; totalCache += e.cache;
+      totalCacheWrite += e.cacheWrite || 0;
+      const engine = String(e.engine || "other").toUpperCase();
+      if (!providersMap.has(engine)) providersMap.set(engine, { ...empty(engine), models: new Map() });
+      const provider = providersMap.get(engine);
+      add(provider, e);
+      if (!provider.models.has(e.model)) provider.models.set(e.model, empty(e.model));
+      add(provider.models.get(e.model), e);
+      if (!modelsMap.has(e.model)) modelsMap.set(e.model, { ...empty(e.model), providers: new Set() });
+      const model = modelsMap.get(e.model);
+      add(model, e); model.providers.add(engine);
     }
-
-    const allModels = Object.values(mMap).map(m => ({
-      name: m.name,
-      tokens: m.tokens,
-      tokensFormatted: formatTokens(m.tokens),
-      cost: m.cost,
-      costFormatted: "$" + m.cost.toFixed(2),
-      percent: totalTokens > 0 ? Number(((m.tokens / totalTokens) * 100).toFixed(1)) : 0
-    })).sort((a, b) => b.tokens - a.tokens);
-
-    const providers = Object.values(pMap).map(p => {
-      const pModels = Object.entries(p.modelsMap).map(([mName, mData]) => ({
-        name: mName,
-        tokens: mData.tokens,
-        tokensFormatted: formatTokens(mData.tokens),
-        cost: mData.cost,
-        costFormatted: "$" + mData.cost.toFixed(2),
-        percent: p.tokens > 0 ? Number(((mData.tokens / p.tokens) * 100).toFixed(1)) : 0
-      })).sort((a, b) => b.tokens - a.tokens);
-
-      return {
-        name: p.name,
-        tokens: p.tokens,
-        tokensFormatted: formatTokens(p.tokens),
-        cost: p.cost,
-        costFormatted: "$" + p.cost.toFixed(2),
-        percent: totalTokens > 0 ? Number(((p.tokens / totalTokens) * 100).toFixed(2)) : 0,
-        modelCount: p.models.size,
-        models: pModels
-      };
-    }).sort((a, b) => b.tokens - a.tokens);
-
-    providers.unshift({
-      name: "全部",
-      isAll: true,
-      tokens: totalTokens,
-      tokensFormatted: formatTokens(totalTokens),
-      cost: totalCost,
-      costFormatted: "$" + totalCost.toFixed(2),
-      percent: 100.0,
-      modelCount: Object.keys(mMap).length,
-      models: allModels
-    });
-
-    return {
-      totalTokens,
-      totalTokensFormatted: formatTokens(totalTokens),
-      totalCost: Number(totalCost.toFixed(2)),
-      totalCostFormatted: "$" + totalCost.toFixed(2),
-      totalInput,
-      totalOutput,
-      totalCache,
-      totalModels: Object.keys(mMap).length,
-      cacheHitRate: (totalInput + totalCache) > 0 ? Number(((totalCache / (totalInput + totalCache)) * 100).toFixed(1)) : 0,
-      providers,
-      allModels
-    };
+    const allModels = [...modelsMap.values()].map(m => ({ ...display(m, total.tokens), providers: [...m.providers] }))
+      .sort((a,b) => b.tokens - a.tokens);
+    const providers = [...providersMap.values()].map(p => ({ ...display(p, total.tokens), modelCount: p.models.size,
+      models: [...p.models.values()].map(m => display(m, p.tokens)).sort((a,b) => b.tokens - a.tokens) }))
+      .sort((a,b) => b.tokens - a.tokens);
+    providers.unshift({ ...display(total, total.tokens), isAll: true, modelCount: allModels.length, models: allModels });
+    return { totalTokens: total.tokens, totalTokensFormatted: formatTokens(total.tokens),
+      totalCost: total.cost, totalCostFormatted: formatCost(total.cost, total.unpricedTokens, total.pricedTokens),
+      unpricedTokens: total.unpricedTokens, pricedTokens: total.pricedTokens,
+      totalInput, totalOutput, totalCache, totalCacheWrite, totalModels: allModels.length,
+      cacheHitRate: totalInput + totalCache > 0 ? Number((totalCache / (totalInput + totalCache) * 100).toFixed(1)) : 0,
+      providers, allModels };
   }
 
   const heatmap = {};
@@ -589,9 +1475,9 @@ async function scanFallback(home, env) {
     const d = new Date(e.ts);
     const pad = (n) => String(n).padStart(2, "0");
     const dayStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-    if (!heatmap[dayStr]) heatmap[dayStr] = { tokens: 0, cost: 0 };
-    heatmap[dayStr].tokens += e.total;
-    heatmap[dayStr].cost += e.cost;
+    if (!heatmap[dayStr]) heatmap[dayStr] = empty(dayStr);
+    add(heatmap[dayStr], e);
+    heatmap[dayStr].costFormatted = formatCost(heatmap[dayStr].cost, heatmap[dayStr].unpricedTokens, heatmap[dayStr].pricedTokens);
   }
 
   return {
@@ -600,16 +1486,19 @@ async function scanFallback(home, env) {
     month: aggregate(allEntries, monthStart),
     all: aggregate(allEntries, 0),
     heatmap,
-    source: native.entries.length ? "local-native-and-appdb-scan" : "local-appdb-scan",
-    warnings: [...warnings],
+    source: scan.source,
+    pricing: { ...pricing.info, unpricedModels, aggregated: allEntries.some(e => e.aggregated) },
+    warnings: scan.warnings,
     fetchedAt: Date.now()
   };
 }
 
-async function runScan({ homeDir = os.homedir(), env = process.env } = {}) {
-  const ttResult = await scanTokenTrackerBuckets(homeDir);
-  if (ttResult) return ttResult;
-  return scanFallback(homeDir, env);
+async function runScan({ homeDir = os.homedir(), env = process.env, forcePricing = false, fetchPrices, nowMs } = {}) {
+  const [pricing, scan] = await Promise.all([
+    loadPricing({ homeDir, forcePricing, fetchPrices, nowMs }),
+    (async () => await scanTokenTrackerBuckets(homeDir) || await scanFallback(homeDir, env))(),
+  ]);
+  return aggregateUsage(scan, pricing);
 }
 
 if (require.main === module) {

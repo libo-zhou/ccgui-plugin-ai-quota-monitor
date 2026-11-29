@@ -50,6 +50,7 @@
 - `network:127.0.0.1:4096`：读取当前连接的 OpenCode 本地服务的 Go 配额和 Console 预算。
 - `network:management-api.x.ai:443`：向 xAI Management API 只读查询团队账单额度。
 - `network:opencode.ai:443`、`network:open.bigmodel.cn:443`、`network:api.z.ai:443`、`network:api.kimi.com:443`：使用填写的套餐 API Key 查询对应服务的配额。
+- `network:models.dev:443`：扫描器通过 HTTPS 下载公开模型价目表；只发送固定地址的 GET 请求，不上传 Token 记录、对话或登录信息。价格缓存位于 `~/.ccgui-next/plugin-data/ai-quota-monitor/pricing-v1.json`。
 - `limits.read`：向 CC GUI 宿主请求 Claude Code 与 Grok Build 的额度窗口。登录凭据由宿主在授权后读取。拒绝后，可从插件详情页检查或更改授权。
 - `storage`：保存原有服务的额度缓存、展示列表及其他设置。输入的 API Key 和服务密码仅用于当次运行，隐藏或断开服务后清除。
 - `events`：读取当前会话的引擎标识，用于状态栏自动聚焦；不读取会话消息。
@@ -61,8 +62,16 @@ Codex 用量请求只发往声明的 `chatgpt.com` 域名；CodeBuddy 请求发�
 
 可以在插件设置中调整自动刷新间隔（0 表示关闭自动刷新）、底部状态栏显示模式和低额度阈值。弹窗中的刷新按钮更新当前服务或用量视图。「AI 配额: 刷新用量与积分」命令会刷新所有可见且已连接的服务和本地用量。Claude 和 Grok 订阅通过连接按钮或手动刷新查询。
 
+## 成本估算与价格同步
+
+TokenTracker、原生 Codex / Claude Code 日志及旧数据库共用一个价目表。自动扫描时每 24 小时从 [models.dev](https://models.dev) 更新价格，手动刷新用量会立即重新同步并重算所有历史汇总。页面显示来源、更新时间与同步失败状态；失败时保留上次有效缓存，首次离线使用内置价格。
+
+内置快照于 2026-11-29 对照 [OpenAI 官方价格](https://developers.openai.com/api/docs/pricing) 和 [Claude 官方价格](https://platform.claude.com/docs/en/about-claude/pricing) 核验，包含最新 GPT 6.2、Claude Fable / Mythos 5.2、Opus / Sonnet / Haiku 5.5 等模型。价格单位为美元 / 百万 Token。同步源为第三方公开目录，可能与官方最新调整存在时间差。
+
+金额是按**当前 API 单价重新估算**的 Token 成本，不代表 ChatGPT / Claude 订阅实际扣款，也不包含中转商折扣、工具调用等费用。分别计算普通输入、输出、缓存读取及写入；日志明确记录时应用长上下文、速度档位和长 TTL 写缓存价格。缺失速度 / TTL 信息按标准档位与默认短 TTL 估算；TokenTracker 的小时汇总如包含快速档位、长上下文及其交集标记，会分别计价；未标注的部分按基础价估算。未知模型或缺失所需费率显示「未定价」，混合汇总用「≥」表示仅计已知金额，避免套用其他模型的价格。
+
 ## 开发与打包
 
-界面源码在 src/main.js，配额接口在 src/quota-services.js。两者在构建时合为根目录的 main.js，可直接从本地目录安装。插件没有运行时外部模块依赖。manifest.json 声明插件信息、权限与设置项，styles.css 定义状态栏和弹窗样式。
+界面源码在 src/main.js，配额接口在 src/quota-services.js。两者在构建时合为根目录的 main.js，可直接从本地目录安装。`scripts/usage-scanner.cjs`、`scripts/usage-pricing.cjs` 与 `scripts/pricing-snapshot.json` 在构建时合并为单文件 `usage-scanner.cjs`，插件没有运行时外部模块依赖。manifest.json 声明插件信息、权限与设置项，styles.css 定义状态栏和弹窗样式。
 
 运行 pnpm test 执行配额接口、展示偏好和本地用量扫描测试。pnpm build 会同步本地安装入口并生成 dist/ 发布包；pnpm validate 检查 manifest、权限声明、README 图片和发布产物。推送与 manifest 版本一致的 Git tag 后，GitHub Actions 会构建并发布安装所需的文件。

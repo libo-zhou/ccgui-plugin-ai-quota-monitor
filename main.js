@@ -1005,7 +1005,7 @@ export default function activate(ctx) {
   }
 
   // ── 本地多源 Token 与消耗统计扫描器 ──────────────────────────────────────────
-  async function fetchLocalUsageStats() {
+  async function fetchLocalUsageStats(forcePricing = false) {
     const runnerCode =
       'const fs=require("fs"),path=require("path"),os=require("os");' +
       'const h=os.homedir();' +
@@ -1013,7 +1013,7 @@ export default function activate(ctx) {
       'path.join(h,".ccgui-next","plugins","ai-quota-monitor","scripts","usage-scanner.cjs"),' +
       'path.join(h,"ccgui-plugins","ai-quota-monitor","scripts","usage-scanner.cjs")];' +
       'const t=p.find(x=>fs.existsSync(x));' +
-      'if(t){const mod=require(t);if(typeof mod.runScan==="function"){Promise.resolve(mod.runScan()).then(res=>process.stdout.write(JSON.stringify(res))).catch(err=>process.stdout.write(JSON.stringify({error:err.message})));}}' +
+      'if(t){const mod=require(t);if(typeof mod.runScan==="function"){Promise.resolve(mod.runScan({forcePricing:' + (forcePricing === true ? 'true' : 'false') + '})).then(res=>process.stdout.write(JSON.stringify(res))).catch(err=>process.stdout.write(JSON.stringify({error:err.message})));}}' +
       'else{process.stdout.write(JSON.stringify({error:"Scanner not found"}));}';
 
     try {
@@ -1175,7 +1175,7 @@ export default function activate(ctx) {
       return !services[id].manualOnly && connection?.mode !== "channel"
         && !(connection?.detected && cachedData?.[id]?.error);
     });
-    await Promise.all([...ids.map(fetchProvider), fetchUsageOnly()]);
+    await Promise.all([...ids.map(fetchProvider), fetchUsageOnly(manual)]);
     if (disposed || !cachedData) return;
     try {
       ctx.events.emit(`plugin:${ctx.pluginId}:updated`, legacyCacheData());
@@ -1184,12 +1184,12 @@ export default function activate(ctx) {
     }
   }
 
-  async function fetchUsageOnly() {
+  async function fetchUsageOnly(forcePricing = false) {
     if (disposed || ctx.host?.isWeb || isFetchingUsage) return false;
     isFetchingUsage = true;
     notifySubscribers();
     try {
-      const result = await fetchLocalUsageStats();
+      const result = await fetchLocalUsageStats(forcePricing);
       if (!result || result.error || disposed) return false;
       cachedData = { ...cachedData, usageStats: result };
       void persistCache();
@@ -1808,6 +1808,7 @@ export default function activate(ctx) {
         dayNum: d.getDate(),
         tok,
         cost,
+        costFormatted: entry?.costFormatted || formatCostDisplay(cost),
       });
       if (dayOfWeek === 6 || d.getTime() >= now.getTime()) {
         weeks.push(currWeek);
@@ -1854,7 +1855,7 @@ export default function activate(ctx) {
         } else {
           const lvl = getLevel(day.tok);
           const tooltip = day.tok > 0
-            ? `${day.dateStr}: ${formatTokensShort(day.tok)} Token (${formatCostDisplay(day.cost)})`
+            ? `${day.dateStr}: ${formatTokensShort(day.tok)} Token (${day.costFormatted})`
             : `${day.dateStr}: 无记录`;
           cells.push(
             h("div", {
@@ -2030,7 +2031,18 @@ export default function activate(ctx) {
         { className: "gqc-stat-hero" },
         h("span", { className: "gqc-stat-hero-label" }, usageRange === "today" ? "TOKEN 总数 (今日)" : "TOKEN 消耗总数"),
         h("span", { className: "gqc-stat-hero-number" }, currentRangeData.totalTokensFormatted || "0"),
-        h("span", { className: "gqc-stat-hero-cost" }, currentRangeData.totalCostFormatted || "$0.00"),
+        h("span", { className: "gqc-stat-hero-cost" }, (currentRangeData.totalCostFormatted || "$0.00") + " · API 估算"),
+        usageStats.pricing
+          ? h("span", { title: usageStats.pricing.notice, style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)" } },
+              "价格：" + (usageStats.pricing.source === "models.dev" ? "models.dev" : "内置核验价格") +
+              " · " + (usageStats.pricing.fetchedAt ? new Date(usageStats.pricing.fetchedAt).toLocaleString() : usageStats.pricing.verifiedAt) +
+              (usageStats.pricing.syncFailed ? " · 同步失败，使用备用价格" : "") +
+              (usageStats.pricing.cacheWriteFailed ? " · 缓存保存失败" : ""))
+          : null,
+        h("span", { style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)", maxWidth: "100%" } },
+          "按当前 API 单价估算，非订阅账单；未记录的计费档位按标准价。" +
+          (usageStats.pricing?.aggregated ? " 未标注上下文或速度的汇总记录按基础价估算。" : "") +
+          (currentRangeData.unpricedTokens > 0 ? " 含未定价用量，金额仅计已知部分。" : "")),
         currentRangeData.totalTokens === 0
           ? h("span", { style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)", marginTop: "4px" } },
               usageRange === "today" ? "今日暂无消耗 · 点击「周」或「月」查看用量" : "所选时段暂无本地用量记录")
@@ -2478,7 +2490,7 @@ export default function activate(ctx) {
               }, label)),
             ),
             !managing && (viewMode === "usage"
-              ? h(RefreshButton, { key: "usage", busy: usageLoading, label: "刷新用量统计", action: fetchUsageOnly })
+              ? h(RefreshButton, { key: "usage", busy: usageLoading, label: "刷新用量统计", action: () => fetchUsageOnly(true) })
               : h(RefreshButton, { key: selectedId, busy: serviceLoading, label: "刷新当前服务",
                 disabled: !selectedId || (service.connect && !connectedIds.includes(selectedId)), action: () => fetchProvider(selectedId) })),
             h("button", { type: "button", className: "gqc-icon-button", title: "关闭", "aria-label": "关闭看板", onClick: onClose },
@@ -2488,7 +2500,7 @@ export default function activate(ctx) {
         managing ? h(ManageServices, { visibleIds: visibleServices, onClose: finishManage })
           : viewMode === "usage"
             ? renderUsageStatsView(data?.usageStats, loading, usageLoading, config, usageRange, setUsageRange,
-                () => void fetchUsageOnly(), selectedUsageProvider, setSelectedUsageProvider)
+                () => void fetchUsageOnly(true), selectedUsageProvider, setSelectedUsageProvider)
             : h("div", { className: "gqc-quota-stack" },
                 service && h("div", { className: "gqc-service-tabs", role: "tablist", "aria-label": "配额服务",
                   onKeyDown: onTabKeyDown }, visibleServices.map((id) => {

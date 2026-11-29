@@ -15,7 +15,7 @@ try { ({ DatabaseSync } = require("node:sqlite")); } catch (_) {}
 function fixture(t) {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "quota-usage-"));
   t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
-  return { homeDir, env: {} };
+  return { homeDir, env: {}, fetchPrices: async () => { throw new Error("offline fixture"); } };
 }
 function write(homeDir, relative, contents) {
   const file = path.join(homeDir, relative);
@@ -161,4 +161,61 @@ test("没有任何本地记录时返回正常空统计", async t => {
   assert.equal(result.all.totalTokens, 0);
   assert.deepEqual(result.heatmap, {});
   assert.deepEqual(result.warnings, []);
+});
+
+test('原生日志和 TokenTracker 使用同一同步价格，刷新后重新计算所有汇总', async t => {
+  const options = fixture(t);
+  const u = { ...usage(100,10,60), cache_write_input_tokens:20 };
+  jsonl(options.homeDir,'.codex/sessions/prices.jsonl',[meta('prices'),context('gpt-6-astra'),record('price-r',u),count(u)]);
+  const native = await runScan(options);
+  const expected = (20*10+20*12.5+10*50+60)/1e6;
+  assert.ok(Math.abs(native.all.totalCost-expected)<1e-12);
+  assert.equal(native.all.totalCacheWrite,20);
+  assert.equal(native.all.totalTokens,110);
+  const file = '.tokentracker/tracker/cursor-store-v2/generations/gen-1/core.json';
+  write(options.homeDir,file,JSON.stringify({hourly:{buckets:{['codex|gpt-6-astra|'+today]:{
+    totals:{input_tokens:20,output_tokens:10,cached_input_tokens:60,cache_creation_input_tokens:20,total_tokens:110}
+  }}}}));
+  const tracker = await runScan(options);
+  assert.equal(tracker.all.totalCost,native.all.totalCost);
+  const fetchPrices = async () => ({openai:{models:{'gpt-6-astra':{cost:{input:20,output:100,cache_read:2,cache_write:25}}}},
+    anthropic:{models:{'claude-opus-5-5':{cost:{input:4,output:20,cache_read:.2,cache_write:5}}}}});
+  const synced = await runScan({...options,forcePricing:true,fetchPrices});
+  assert.equal(synced.all.totalCost,native.all.totalCost*2);
+  assert.equal(synced.today.totalCost,synced.all.totalCost);
+  assert.equal(Object.values(synced.heatmap)[0].cost,synced.all.totalCost);
+});
+
+test('Claude 5m / 1h 写缓存费率、未知模型及热力图不会误显示免费', async t => {
+  const options = fixture(t);
+  const assistant = (id,model) => ({timestamp:today,sessionId:'claude',message:{id,role:'assistant',model,
+    usage:{input_tokens:100,output_tokens:10,cache_read_input_tokens:500,cache_creation_input_tokens:400,
+      cache_creation:{ephemeral_5m_input_tokens:300,ephemeral_1h_input_tokens:100}}}});
+  jsonl(options.homeDir,'.claude/projects/test/session.jsonl',[assistant('a','claude-opus-5-5'),assistant('b','unknown')]);
+  const result = await runScan(options);
+  assert.ok(Math.abs(result.all.totalCost-(100*4+10*20+500*.2+300*5+100*8)/1e6)<1e-12);
+  assert.equal(result.all.unpricedTokens,1010);
+  assert.match(result.all.totalCostFormatted,/^≥\$/);
+  assert.equal(result.all.allModels.find(m=>m.name==='unknown').costFormatted,'未定价');
+  assert.match(Object.values(result.heatmap)[0].costFormatted,/^≥\$/);
+  assert.deepEqual(result.pricing.unpricedModels,['unknown']);
+});
+
+test('TokenTracker 已记录的快速/长上下文交集正确收费，不重复增加 Token', async t => {
+  const options = fixture(t);
+  const tks={ input_tokens:1000, output_tokens:100, cached_input_tokens:500, cache_creation_input_tokens:200,
+    reasoning_output_tokens:50, total_tokens:1800,
+    long_context_input_tokens:400, long_context_output_tokens:40, long_context_cached_input_tokens:200, long_context_cache_creation_input_tokens:80,
+    priority_input_tokens:300,priority_output_tokens:30,priority_cached_input_tokens:150,priority_cache_creation_input_tokens:60,
+    priority_long_context_input_tokens:100,priority_long_context_output_tokens:10,priority_long_context_cached_input_tokens:50,priority_long_context_cache_creation_input_tokens:20,
+    ultrafast_input_tokens:100,ultrafast_output_tokens:10,ultrafast_cached_input_tokens:50,ultrafast_cache_creation_input_tokens:20,
+    ultrafast_long_context_input_tokens:100,ultrafast_long_context_output_tokens:10,ultrafast_long_context_cached_input_tokens:50,ultrafast_long_context_cache_creation_input_tokens:20 };
+  write(options.homeDir,'.tokentracker/tracker/cursor-store-v2/generations/gen-1/core.json',JSON.stringify({hourly:{buckets:{['codex|gpt-6-astra|'+today]:{totals:tks}}}}));
+  const result=await runScan(options);
+  const base=(1000*10+100*50+500+200*12.5)/1e6;
+  const longPremium=(400*10+40*25+200+80*12.5)/1e6;
+  const fastPremium=(300*10+30*50+150+60*12.5+100*10+10*25+50+20*12.5)/1e6;
+  const ultraPremium=5*(100*20+10*75+50*2+20*25)/1e6;
+  assert.ok(Math.abs(result.all.totalCost-base-longPremium-fastPremium-ultraPremium)<1e-12);
+  assert.equal(result.all.totalTokens,1800);assert.equal(result.all.totalInput,1200);assert.equal(result.all.totalOutput,100);
 });
