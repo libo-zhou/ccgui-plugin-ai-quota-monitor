@@ -43,7 +43,7 @@ function parseCatalog(data) {
 
 function downloadCatalog() {
   return new Promise((resolve, reject) => {
-    const request = https.get(PRICE_URL, { headers: { "User-Agent": "CCGUI-ai-quota-monitor/0.7.3", Accept: "application/json", "Accept-Encoding": "gzip" } }, response => {
+    const request = https.get(PRICE_URL, { headers: { "User-Agent": "CCGUI-ai-quota-monitor/0.7.4", Accept: "application/json", "Accept-Encoding": "gzip" } }, response => {
       if (response.statusCode !== 200) { response.resume(); reject(new Error("Price HTTP " + response.statusCode)); return; }
       const body = response.headers["content-encoding"] === "gzip" ? response.pipe(zlib.createGunzip()) : response;
       const chunks = [];
@@ -113,7 +113,10 @@ function resolvePrice(pricing, model) {
     pricing.aliases = new Map();
     for (const [key, value] of Object.entries(pricing.models)) {
       const alias = key.slice(key.indexOf("/") + 1);
-      pricing.aliases.set(alias, pricing.aliases.has(alias) ? null : value);
+      // A bare model name may be served by several providers. Keep the first
+      // deterministic provider entry so users get a useful estimate instead
+      // of "unpriced" whenever the source log omitted the provider prefix.
+      if (!pricing.aliases.has(alias)) pricing.aliases.set(alias, value);
     }
   }
   for (const candidate of candidates) {

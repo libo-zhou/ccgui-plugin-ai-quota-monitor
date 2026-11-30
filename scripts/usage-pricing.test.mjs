@@ -75,6 +75,15 @@ test('模型别名可解析；未知、缺失缓存价格不能伪造费用；�
   assert.throws(() => parseCatalog({error:'blocked'}));
 });
 
+test('同名模型出现在多家供应商时按目录顺序取第一个价格', () => {
+  const duplicate = { models: parseCatalog({
+    openai: { models: { same: { cost: { input: 1, output: 2, cache_read: .1 } } } },
+    anthropic: { models: { same: { cost: { input: 3, output: 4, cache_read: .2 } } } },
+  }) };
+  assert.equal(resolvePrice(duplicate, 'same').cost.input, 1);
+  assert.equal(resolvePrice(duplicate, 'router/same').cost.input, 1);
+});
+
 test('自动同步缓存24小时，手动刷新立即更新，失败保留上次有效价格', async t => {
   const options = fixture(t); let calls = 0;
   const fetchPrices = async () => {calls++;return catalog(calls+10);};
