@@ -1742,17 +1742,6 @@ export default function activate(ctx) {
         h("span", { className: "gqc-stat-hero-label" }, usageRange === "today" ? "TOKEN 总数 (今日)" : "TOKEN 消耗总数"),
         h("span", { className: "gqc-stat-hero-number" }, currentRangeData.totalTokensFormatted || "0"),
         h("span", { className: "gqc-stat-hero-cost" }, (currentRangeData.totalCostFormatted || "$0.00") + " · API 估算"),
-        usageStats.pricing
-          ? h("span", { title: usageStats.pricing.notice, style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)" } },
-              "价格：" + (usageStats.pricing.source === "models.dev" ? "models.dev" : "内置核验价格") +
-              " · " + (usageStats.pricing.fetchedAt ? new Date(usageStats.pricing.fetchedAt).toLocaleString() : usageStats.pricing.verifiedAt) +
-              (usageStats.pricing.syncFailed ? " · 同步失败，使用备用价格" : "") +
-              (usageStats.pricing.cacheWriteFailed ? " · 缓存保存失败" : ""))
-          : null,
-        h("span", { style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)", maxWidth: "100%" } },
-          "按当前 API 单价估算，非订阅账单；未记录的计费档位按标准价。" +
-          (usageStats.pricing?.aggregated ? " 未标注上下文或速度的汇总记录按基础价估算。" : "") +
-          (currentRangeData.unpricedTokens > 0 ? " 含未定价用量，金额仅计已知部分。" : "")),
         currentRangeData.totalTokens === 0
           ? h("span", { style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)", marginTop: "4px" } },
               usageRange === "today" ? "今日暂无消耗 · 点击「周」或「月」查看用量" : "所选时段暂无本地用量记录")
