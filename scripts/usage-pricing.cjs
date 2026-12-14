@@ -43,7 +43,7 @@ function parseCatalog(data) {
 
 function downloadCatalog() {
   return new Promise((resolve, reject) => {
-    const request = https.get(PRICE_URL, { headers: { "User-Agent": "CCGUI-ai-quota-monitor/0.7.4", Accept: "application/json", "Accept-Encoding": "gzip" } }, response => {
+    const request = https.get(PRICE_URL, { headers: { "User-Agent": "CCGUI-ai-quota-monitor/0.7.5", Accept: "application/json", "Accept-Encoding": "gzip" } }, response => {
       if (response.statusCode !== 200) { response.resume(); reject(new Error("Price HTTP " + response.statusCode)); return; }
       const body = response.headers["content-encoding"] === "gzip" ? response.pipe(zlib.createGunzip()) : response;
       const chunks = [];

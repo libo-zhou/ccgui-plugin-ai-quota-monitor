@@ -452,5 +452,5 @@ if (require.main === module) {
     process.stdout.write(JSON.stringify({ error: err.message }));
   });
 } else {
-  module.exports = { runScan };
+  module.exports = { runScan, usageTransfer: require("./usage-transfer.cjs") };
 }

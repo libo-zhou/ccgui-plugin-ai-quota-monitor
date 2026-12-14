@@ -60,7 +60,7 @@ Codex 用量请求只发往声明的 `chatgpt.com` 域名；CodeBuddy 请求发�
 
 ## 刷新与设置
 
-可以在插件设置中调整自动刷新间隔（0 表示关闭自动刷新）、底部状态栏显示模式和低额度阈值。弹窗中的刷新按钮更新当前服务或用量视图。「AI 配额: 刷新用量与积分」命令会刷新所有可见且已连接的服务和本地用量。Claude 和 Grok 订阅通过连接按钮或手动刷新查询。
+可以在插件设置中调整自动刷新间隔（0 表示关闭自动刷新）、底部状态栏显示模式和低额度阈值。弹窗中的刷新按钮更新当前服务或用量视图。「AI 配额: 刷新用量与积分」命令会刷新所有可见且已连接的服务和本地用量。Claude 和 Grok 订阅通过连接按钮或手动刷新查询。本地用量结果会压缩传回界面，较大结果分段读取，完整读取后更新缓存。分段传输使用的临时文件仅包含统计汇总，保存在插件数据目录，读取结束后清理。
 
 ## 成本估算与价格同步
 
@@ -72,6 +72,6 @@ TokenTracker、原生 Codex / Claude Code 日志及旧数据库共用一个价�
 
 ## 开发与打包
 
-界面源码在 src/main.js，配额接口在 src/quota-services.js。两者在构建时合为根目录的 main.js，可直接从本地目录安装。`scripts/usage-scanner.cjs`、`scripts/usage-pricing.cjs` 与 `scripts/pricing-snapshot.json` 在构建时合并为单文件 `usage-scanner.cjs`，插件没有运行时外部模块依赖。manifest.json 声明插件信息、权限与设置项，styles.css 定义状态栏和弹窗样式。
+界面源码在 `src/main.js`，配额接口在 `src/quota-services.js`，用量传输在 `src/usage-transport.js`。构建时合为根目录的 `main.js`，可直接从本地目录安装。`scripts/usage-scanner.cjs`、`scripts/usage-transfer.cjs`、`scripts/usage-pricing.cjs` 与 `scripts/pricing-snapshot.json` 在构建时合并为单文件 `usage-scanner.cjs`，插件没有运行时外部模块依赖。manifest.json 声明插件信息、权限与设置项，styles.css 定义状态栏和弹窗样式。
 
 运行 pnpm test 执行配额接口、展示偏好和本地用量扫描测试。pnpm build 会同步本地安装入口并生成 dist/ 发布包；pnpm validate 检查 manifest、权限声明、README 图片和发布产物。推送与 manifest 版本一致的 Git tag 后，GitHub Actions 会构建并发布安装所需的文件。

@@ -716,38 +716,13 @@ export default function activate(ctx) {
 
   // ── 本地多源 Token 与消耗统计扫描器 ──────────────────────────────────────────
   async function fetchLocalUsageStats(forcePricing = false) {
-    const runnerCode =
-      'const fs=require("fs"),path=require("path"),os=require("os");' +
-      'const h=os.homedir();' +
-      'const p=[path.join(h,".ccgui-next","plugins","ai-quota-monitor","usage-scanner.cjs"),' +
-      'path.join(h,".ccgui-next","plugins","ai-quota-monitor","scripts","usage-scanner.cjs"),' +
-      'path.join(h,"ccgui-plugins","ai-quota-monitor","scripts","usage-scanner.cjs")];' +
-      'const t=p.find(x=>fs.existsSync(x));' +
-      'if(t){const mod=require(t);if(typeof mod.runScan==="function"){Promise.resolve(mod.runScan({forcePricing:' + (forcePricing === true ? 'true' : 'false') + '})).then(res=>process.stdout.write(JSON.stringify(res))).catch(err=>process.stdout.write(JSON.stringify({error:err.message})));}}' +
-      'else{process.stdout.write(JSON.stringify({error:"Scanner not found"}));}';
-
     try {
-      const res = await ctx.bridge.invoke("plugin_exec_run", {
-        bin: "node",
-        args: ["--no-warnings", "-e", runnerCode],
-        timeoutMs: 30000,
+      return await readLocalUsage((command, args) => ctx.bridge.invoke(command, args), {
+        forcePricing,
+        isActive: () => !disposed,
       });
-      if (res.code !== 0) {
-        console.warn("[ai-quota-monitor] usage scan error:", res.stderr);
-        return null;
-      }
-      const raw = (res.stdout || "").trim();
-      const start = raw.indexOf("{");
-      const end = raw.lastIndexOf("}");
-      if (start >= 0 && end > start) {
-        const parsed = JSON.parse(raw.slice(start, end + 1));
-        if (parsed && !parsed.error) {
-          return parsed;
-        }
-      }
-      return null;
-    } catch (e) {
-      console.warn("[ai-quota-monitor] usage scan failed:", e);
+    } catch (error) {
+      if (!disposed) console.warn("[ai-quota-monitor] 本地用量刷新失败", error instanceof Error ? error.message : "无法调用扫描器");
       return null;
     }
   }

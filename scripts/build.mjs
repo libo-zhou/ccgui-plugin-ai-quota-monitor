@@ -7,7 +7,7 @@ const output = resolve(root, "dist");
 const manifest = JSON.parse(await readFile(resolve(root, "manifest.json"), "utf8"));
 
 await mkdir(output, { recursive: true });
-const sources = await Promise.all(["src/quota-services.js", "src/main.js"].map((path) => readFile(resolve(root, path), "utf8")));
+const sources = await Promise.all(["src/quota-services.js", "src/usage-transport.js", "src/main.js"].map((path) => readFile(resolve(root, path), "utf8")));
 const entry = sources.join("\n");
 await writeFile(resolve(root, "main.js"), entry);
 await writeFile(resolve(output, "main.js"), entry);
@@ -20,8 +20,10 @@ for (const screenshot of manifest.screenshots ?? []) {
 }
 const pricing = (await readFile(resolve(root, "scripts/usage-pricing.cjs"), "utf8"))
   .replace('require("./pricing-snapshot.json")', await readFile(resolve(root, "scripts/pricing-snapshot.json"), "utf8"));
+const transfer = await readFile(resolve(root, "scripts/usage-transfer.cjs"), "utf8");
 const scanner = (await readFile(resolve(root, "scripts/usage-scanner.cjs"), "utf8"))
-  .replace('require("./usage-pricing.cjs")', '(() => { const module = { exports: {} };\n' + pricing + '\nreturn module.exports; })()');
+  .replace('require("./usage-pricing.cjs")', '(() => { const module = { exports: {} };\n' + pricing + '\nreturn module.exports; })()')
+  .replace('require("./usage-transfer.cjs")', () => '(() => { const module = { exports: {} };\n' + transfer + '\nreturn module.exports; })()');
 await writeFile(resolve(root, "usage-scanner.cjs"), scanner);
 await writeFile(resolve(output, "usage-scanner.cjs"), scanner);
 await mkdir(resolve(output, "scripts"), { recursive: true });
