@@ -57,6 +57,8 @@ for (const platform of ["win32", "darwin", "linux"]) {
     for (const accessToken of ["fixture-token", { token: "fixture-token" }]) {
       const { result, reads, requests } = await query(platform, JSON.stringify({ auth: { accessToken }, account: {} }));
       assert.equal(result.ok, true);
+      assert.equal(result.used, null);
+      assert.equal(result.remainingPercent, undefined);
       assert.equal(reads.length, 1);
       assert.equal(requests.length, 1);
       assert.equal(requests[0].hostname, "copilot.tencent.com");

@@ -131,6 +131,113 @@ export async function fetchGrokBilling(request, { team, secret } = {}) {
   return { balance, postpaidLimit, notice, fetchedAt: Date.now() };
 }
 
+// agy 返回剩余比例，omp 在 amount 中返回百分数。没有有效数值时不创建卡片。
+export function geminiMeters(items) {
+  function meter(id) {
+    const entry = items.find((item) => item?.id?.includes(id));
+    if (!entry) return null;
+    const amount = entry.amount ?? entry;
+    const raw = Number.isFinite(amount.remaining_fraction) ? amount.remaining_fraction * 100
+      : Number.isFinite(amount.remaining) ? amount.remaining
+      : Number.isFinite(amount.used) ? 100 - amount.used : null;
+    if (raw === null || raw < 0 || raw > 100) return null;
+    const remaining = Math.round(raw * 10) / 10;
+    return {
+      remaining, used: Math.round((100 - remaining) * 10) / 10,
+      resetsAt: resetTime(entry.window?.resetsAt ?? entry.reset_time ?? entry.resetsAt),
+    };
+  }
+  return { weekly: meter("gemini-weekly"), h5: meter("gemini-5h"),
+    p3Weekly: meter("3p-weekly"), p35h: meter("3p-5h") };
+}
+
+// 旧版资源包缓存没有积分上限，却带有默认的 100%。只按可核实的总额和用量计算。
+export function codeBuddyQuotaView(data) {
+  const limit = data.limitNum;
+  const unlimited = limit === -1;
+  const used = Number.isFinite(data.used) && data.used >= 0 && !Array.isArray(data.packages) ? data.used : null;
+  const total = Number.isFinite(limit) && limit >= 0 ? limit : null;
+  const left = total !== null && used !== null ? Math.max(0, Math.round((total - used) * 10) / 10) : null;
+  const remaining = total > 0 && left !== null ? Math.round(left / total * 1000) / 10 : null;
+  return { unlimited, used, total, left, remaining };
+}
+
+const CODEX_5H_SECONDS = 5 * 60 * 60;
+const CODEX_WEEK_SECONDS = 7 * 24 * 60 * 60;
+
+function codexResetAt(value) {
+  const parsed = quotaResetTime(typeof value === "string" ? Date.parse(value) : value);
+  return parsed && parsed < 1e12 ? parsed * 1000 : parsed;
+}
+
+function isCodexWindow(seconds, expected) {
+  return Number.isFinite(seconds) && Math.abs(seconds - expected) <= expected * 0.05;
+}
+
+// 详情和状态栏共用同一套展示规则，旧缓存中的短周期不参与 Pro 低额度提醒。
+export function codexQuotaView({ planType, weekly, h5 }) {
+  const key = String(planType ?? "").replace(/[\s_-]/g, "").toUpperCase();
+  const pro = key === "PRO" || key === "PROLITE";
+  return {
+    plan: pro ? (key === "PRO" ? "Pro" : "Pro Lite") : planType,
+    weekly,
+    h5: pro ? null : h5,
+  };
+}
+
+function codexMeter(window) {
+  const used = window?.used_percent;
+  if (!Number.isFinite(used) || used < 0) return null;
+  const seconds = window?.limit_window_seconds;
+  const percent = Math.min(100, used);
+  return {
+    used: percent,
+    remaining: 100 - percent,
+    resetsAt: codexResetAt(window?.reset_at),
+    windowSeconds: Number.isFinite(seconds) ? seconds : null,
+  };
+}
+
+export function parseCodexQuota(value, now = Date.now()) {
+  const rateLimit = value?.rate_limit ?? {};
+  const candidates = [
+    { meter: codexMeter(rateLimit.primary_window), fallback: "h5" },
+    { meter: codexMeter(rateLimit.secondary_window), fallback: "weekly" },
+  ];
+  for (const item of Array.isArray(value?.additional_rate_limits) ? value.additional_rate_limits : []) {
+    for (const key of ["primary_window", "secondary_window"]) {
+      candidates.push({ meter: codexMeter(item?.rate_limit?.[key]) });
+    }
+  }
+
+  let h5 = null;
+  let weekly = null;
+  for (const candidate of candidates) {
+    const meter = candidate.meter;
+    if (!meter) continue;
+    if (isCodexWindow(meter.windowSeconds, CODEX_5H_SECONDS)) {
+      h5 ??= meter;
+    } else if (isCodexWindow(meter.windowSeconds, CODEX_WEEK_SECONDS)) {
+      weekly ??= meter;
+    } else if (meter.windowSeconds == null && candidate.fallback) {
+      if (candidate.fallback === "h5") h5 ??= meter;
+      if (candidate.fallback === "weekly") weekly ??= meter;
+    }
+  }
+  if (!h5 && !weekly) return { error: "Codex 接口没有返回可展示的限额。" };
+
+  const count = value?.rate_limit_reset_credits?.available_count;
+  const resetCount = count == null || count === "" ? NaN : Number(count);
+  return {
+    email: value?.email || "",
+    planType: String(value?.plan_type || "Codex").toUpperCase(),
+    resetCredits: Number.isFinite(resetCount) && resetCount >= 0 ? resetCount : null,
+    weekly,
+    h5,
+    fetchedAt: now,
+  };
+}
+
 const OPEN_CODE_GO_URL = "https://opencode.ai/inference/go/v1/usage";
 const KIMI_USAGE_URL = "https://api.kimi.com/coding/v1/usages";
 const GLM_ORIGINS = { cn: "https://open.bigmodel.cn", global: "https://api.z.ai" };
@@ -242,7 +349,9 @@ export async function fetchKimiQuota(request, { secret } = {}) {
 function hostWindow(window, provider) {
   const used = window?.usedPercent;
   if (!Number.isFinite(used) || used < 0 || used > 100 || typeof window.id !== "string") return null;
-  const [label, shortLabel] = window.kind === "session" ? ["5 小时滚动配额", "5H"]
+  const [label, shortLabel] = window.kind === "session" && window.windowSeconds && window.windowSeconds !== 18000
+    ? ["当前会话配额", "会话"]
+    : window.kind === "session" ? ["5 小时滚动配额", "5H"]
     : window.kind === "weekly" ? ["每周配额", "7D"]
     : window.id === "monthly" ? ["每月配额", "月"]
     : provider === "grok" ? ["当前计费周期", "周期"]
@@ -505,12 +614,12 @@ export default function activate(ctx) {
   function getToneColor(tone) {
     switch (tone) {
       case "danger":
-        return "#dc2626";
+        return "var(--gqc-danger, #dc2626)";
       case "warn":
-        return "#d97706";
+        return "var(--gqc-warn, #d97706)";
       case "safe":
       default:
-        return "#16a34a";
+        return "var(--gqc-safe, #16a34a)";
     }
   }
 
@@ -872,39 +981,8 @@ export default function activate(ctx) {
       throw new Error("agy 配额数据中未找到限额分组");
     }
 
-    const gWeekly = allBuckets.find((b) => b.id && b.id.includes("gemini-weekly"));
-    const g5h = allBuckets.find((b) => b.id && b.id.includes("gemini-5h"));
-    const p3Weekly = allBuckets.find((b) => b.id && b.id.includes("3p-weekly"));
-    const p35h = allBuckets.find((b) => b.id && b.id.includes("3p-5h"));
-
-    function parseBucket(bucket) {
-      if (!bucket) return null;
-      let remaining = 100;
-      if (typeof bucket.remaining_fraction === "number") {
-        remaining = bucket.remaining_fraction * 100;
-      } else if (typeof bucket.remaining === "number") {
-        remaining = bucket.remaining;
-      }
-      remaining = Math.max(0, Math.min(100, Math.round(remaining * 10) / 10));
-      const used = Math.round((100 - remaining) * 10) / 10;
-
-      let resetsAt = null;
-      const rawReset = bucket.reset_time || bucket.resetsAt;
-      if (rawReset) {
-        if (typeof rawReset === "number") {
-          resetsAt = rawReset;
-        } else {
-          const parsed = Date.parse(rawReset);
-          if (!isNaN(parsed)) resetsAt = parsed;
-        }
-      }
-
-      return {
-        remaining,
-        used,
-        resetsAt,
-      };
-    }
+    const meters = geminiMeters(allBuckets);
+    if (!Object.values(meters).some(Boolean)) throw new Error("未获取到有效的 Gemini 额度");
 
     let email = "";
     try {
@@ -925,10 +1003,7 @@ export default function activate(ctx) {
       source: "agy",
       email,
       projectId: "",
-      weekly: parseBucket(gWeekly),
-      h5: parseBucket(g5h),
-      p3Weekly: parseBucket(p3Weekly),
-      p35h: parseBucket(p35h),
+      ...meters,
       fetchedAt: Date.now(),
     };
   }
@@ -955,42 +1030,14 @@ export default function activate(ctx) {
     const limits = agy.limits || [];
     const meta = agy.metadata || {};
 
-    const gWeekly = limits.find((l) => l.id && l.id.includes("gemini-weekly"));
-    const g5h = limits.find((l) => l.id && l.id.includes("gemini-5h"));
-    const p3Weekly = limits.find((l) => l.id && l.id.includes("3p-weekly"));
-    const p35h = limits.find((l) => l.id && l.id.includes("3p-5h"));
-
-    function parseItem(item) {
-      if (!item) return null;
-      const amount = item.amount || {};
-      const window = item.window || {};
-      const remaining = typeof amount.remaining === "number" ? amount.remaining : 100;
-      const used = typeof amount.used === "number" ? amount.used : (100 - remaining);
-      let resetsAt = null;
-      const rawReset = window.resetsAt;
-      if (rawReset) {
-        if (typeof rawReset === "number") {
-          resetsAt = rawReset;
-        } else {
-          const parsed = Date.parse(rawReset);
-          if (!isNaN(parsed)) resetsAt = parsed;
-        }
-      }
-      return {
-        remaining: Math.round(remaining * 10) / 10,
-        used: Math.round(used * 10) / 10,
-        resetsAt,
-      };
-    }
+    const meters = geminiMeters(limits);
+    if (!Object.values(meters).some(Boolean)) throw new Error("未获取到有效的 Gemini 额度");
 
     return {
       source: "omp",
       email: meta.email || "",
       projectId: meta.projectId || "",
-      weekly: parseItem(gWeekly),
-      h5: parseItem(g5h),
-      p3Weekly: parseItem(p3Weekly),
-      p35h: parseItem(p35h),
+      ...meters,
       fetchedAt: agy.fetchedAt || Date.now(),
     };
   }
@@ -1050,37 +1097,7 @@ export default function activate(ctx) {
 
       const json = JSON.parse(response.body);
 
-      const rateLimit = json.rate_limit || {};
-      const primary = rateLimit.primary_window || {};
-      const secondary = rateLimit.secondary_window || {};
-      const resetCredits = json.rate_limit_reset_credits || {};
-
-      const h5Used = typeof primary.used_percent === "number" ? primary.used_percent : 0;
-      const h5Remaining = Math.max(0, 100 - h5Used);
-      let h5ResetsAt = primary.reset_at;
-      if (h5ResetsAt && h5ResetsAt < 1e12) h5ResetsAt *= 1000;
-
-      const wUsed = typeof secondary.used_percent === "number" ? secondary.used_percent : 0;
-      const wRemaining = Math.max(0, 100 - wUsed);
-      let wResetsAt = secondary.reset_at;
-      if (wResetsAt && wResetsAt < 1e12) wResetsAt *= 1000;
-
-      return {
-        email: json.email || "",
-        planType: (json.plan_type || "Codex").toUpperCase(),
-        resetCredits: resetCredits.available_count || 0,
-        weekly: {
-          used: wUsed,
-          remaining: wRemaining,
-          resetsAt: wResetsAt,
-        },
-        h5: {
-          used: h5Used,
-          remaining: h5Remaining,
-          resetsAt: h5ResetsAt,
-        },
-        fetchedAt: Date.now(),
-      };
+      return parseCodexQuota(json);
     } catch (e) {
       return { error: e.message || String(e) };
     }
@@ -1088,7 +1105,7 @@ export default function activate(ctx) {
 
   // ── CodeBuddy (Tencent Copilot) 抓取与解析 ──────────────────────────────────
   async function fetchCodeBuddyQuota() {
-    const nodeInlineCode = 'const fs=require("fs"),path=require("path"),os=require("os"),https=require("https");(async function(){try{const base=process.platform==="win32"?(process.env.LOCALAPPDATA||path.join(os.homedir(),"AppData","Local")):process.platform==="darwin"?path.join(os.homedir(),"Library","Application Support"):(process.env.XDG_DATA_HOME||path.join(os.homedir(),".local","share"));const authFile=path.join(base,"CodeBuddyExtension","Data","Public","auth","Tencent-Cloud.coding-copilot.info");if(!fs.existsSync(authFile)){console.log(JSON.stringify({error:"未找到 CodeBuddy 登录文件，请先在 CodeBuddy 登录。"}));return;}const raw=fs.readFileSync(authFile,"utf8");let d;try{d=JSON.parse(raw);}catch(_){console.log(JSON.stringify({error:"CodeBuddy 登录文件无法解析，请重新登录。"}));return;}const token=d&&d.auth&&(typeof d.auth.accessToken==="string"?d.auth.accessToken:d.auth.accessToken&&d.auth.accessToken.token);if(typeof token!=="string"||!token){console.log(JSON.stringify({error:"CodeBuddy 登录文件中没有访问令牌，请重新登录。"}));return;}const acc=d.account||{};const cred={token,uid:acc.uid||"",enterpriseId:acc.enterpriseId||"",enterpriseName:acc.enterpriseName||"",userName:acc.enterpriseUserName||acc.displayName||acc.nickname||"",accountType:acc.type||"",domain:(d.auth&&d.auth.domain)||"www.codebuddy.cn"};function requestPost(urlPath,body){return new Promise((resolve,reject)=>{const data=JSON.stringify(body||{});const req=https.request({hostname:"copilot.tencent.com",path:urlPath,method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+cred.token,"X-User-Id":cred.uid,"X-Enterprise-Id":cred.enterpriseId,"X-Tenant-Id":cred.enterpriseId,"X-Domain":cred.domain,"X-Product":"SaaS","X-IDE-Name":"CodeBuddyIDE","User-Agent":"CLI/2.177.0 CodeBuddy/2.177.0"},timeout:15000},res=>{let buf="";res.on("data",c=>buf+=c);res.on("end",()=>{try{resolve({status:res.statusCode,data:JSON.parse(buf)});}catch(e){resolve({status:res.statusCode,raw:buf});}});});req.on("error",reject);req.on("timeout",()=>{req.destroy();reject(new Error("网络请求超时"));});req.write(data);req.end();});}let res=null;if(cred.enterpriseId){try{res=await requestPost("/billing/meter/get-enterprise-user-usage",{});}catch(_){}}const rData=res&&res.data&&res.data.data;if(rData&&typeof rData.credit==="number"){const limit=typeof rData.limitNum==="number"?rData.limitNum:0;const used=Math.round(rData.credit*10)/10;const left=limit===-1?null:Math.max(0,Math.round((limit-used)*10)/10);const remainingPercent=limit>0?Math.max(0,Math.min(100,Math.round((left/limit)*1000)/10)):limit===-1?100:0;const usedPercent=limit>0?Math.max(0,Math.min(100,Math.round((used/limit)*1000)/10)):0;let resetsAt=null;if(rData.cycleResetTime||rData.cycleEndTime){const parsed=Date.parse((rData.cycleResetTime||rData.cycleEndTime).replace(/-/g,"/"));if(!isNaN(parsed)) resetsAt=parsed;}console.log(JSON.stringify({ok:true,enterpriseName:cred.enterpriseName,userName:cred.userName,accountType:cred.accountType,uid:cred.uid,limitNum:limit,used,left,remainingPercent,usedPercent,cycleStartTime:rData.cycleStartTime,cycleEndTime:rData.cycleEndTime,resetsAt,fetchedAt:Date.now()}));return;}const sumRes=await requestPost("/billing/meter/get-user-resource-summary",{});const sData=sumRes&&sumRes.data&&sumRes.data.data;if(sData){console.log(JSON.stringify({ok:true,enterpriseName:cred.enterpriseName,userName:cred.userName,accountType:cred.accountType,uid:cred.uid,limitNum:null,used:0,left:null,remainingPercent:100,usedPercent:0,packages:sData.Packages||[],fetchedAt:Date.now()}));return;}console.log(JSON.stringify({error:res?.data?.msg||"查询 CodeBuddy 额度失败"}));}catch(err){console.log(JSON.stringify({error:err.message||String(err)}));}})();';
+    const nodeInlineCode = 'const fs=require("fs"),path=require("path"),os=require("os"),https=require("https");(async function(){try{const base=process.platform==="win32"?(process.env.LOCALAPPDATA||path.join(os.homedir(),"AppData","Local")):process.platform==="darwin"?path.join(os.homedir(),"Library","Application Support"):(process.env.XDG_DATA_HOME||path.join(os.homedir(),".local","share"));const authFile=path.join(base,"CodeBuddyExtension","Data","Public","auth","Tencent-Cloud.coding-copilot.info");if(!fs.existsSync(authFile)){console.log(JSON.stringify({error:"未找到 CodeBuddy 登录文件，请先在 CodeBuddy 登录。"}));return;}const raw=fs.readFileSync(authFile,"utf8");let d;try{d=JSON.parse(raw);}catch(_){console.log(JSON.stringify({error:"CodeBuddy 登录文件无法解析，请重新登录。"}));return;}const token=d&&d.auth&&(typeof d.auth.accessToken==="string"?d.auth.accessToken:d.auth.accessToken&&d.auth.accessToken.token);if(typeof token!=="string"||!token){console.log(JSON.stringify({error:"CodeBuddy 登录文件中没有访问令牌，请重新登录。"}));return;}const acc=d.account||{};const cred={token,uid:acc.uid||"",enterpriseId:acc.enterpriseId||"",enterpriseName:acc.enterpriseName||"",userName:acc.enterpriseUserName||acc.displayName||acc.nickname||"",accountType:acc.type||"",domain:(d.auth&&d.auth.domain)||"www.codebuddy.cn"};function requestPost(urlPath,body){return new Promise((resolve,reject)=>{const data=JSON.stringify(body||{});const req=https.request({hostname:"copilot.tencent.com",path:urlPath,method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer "+cred.token,"X-User-Id":cred.uid,"X-Enterprise-Id":cred.enterpriseId,"X-Tenant-Id":cred.enterpriseId,"X-Domain":cred.domain,"X-Product":"SaaS","X-IDE-Name":"CodeBuddyIDE","User-Agent":"CLI/2.177.0 CodeBuddy/2.177.0"},timeout:15000},res=>{let buf="";res.on("data",c=>buf+=c);res.on("end",()=>{try{resolve({status:res.statusCode,data:JSON.parse(buf)});}catch(e){resolve({status:res.statusCode,raw:buf});}});});req.on("error",reject);req.on("timeout",()=>{req.destroy();reject(new Error("网络请求超时"));});req.write(data);req.end();});}let res=null;if(cred.enterpriseId){try{res=await requestPost("/billing/meter/get-enterprise-user-usage",{});}catch(_){}}const rData=res&&res.data&&res.data.data;if(rData&&typeof rData.credit==="number"){const limit=typeof rData.limitNum==="number"?rData.limitNum:null;const used=Math.round(rData.credit*10)/10;let resetsAt=null;if(rData.cycleResetTime||rData.cycleEndTime){const parsed=Date.parse((rData.cycleResetTime||rData.cycleEndTime).replace(/-/g,"/"));if(!isNaN(parsed)) resetsAt=parsed;}console.log(JSON.stringify({ok:true,enterpriseName:cred.enterpriseName,userName:cred.userName,accountType:cred.accountType,uid:cred.uid,limitNum:limit,used,cycleStartTime:rData.cycleStartTime,cycleEndTime:rData.cycleEndTime,resetsAt,fetchedAt:Date.now()}));return;}const sumRes=await requestPost("/billing/meter/get-user-resource-summary",{});const sData=sumRes&&sumRes.data&&sumRes.data.data;if(sData){console.log(JSON.stringify({ok:true,enterpriseName:cred.enterpriseName,userName:cred.userName,accountType:cred.accountType,uid:cred.uid,limitNum:null,used:null,packages:sData.Packages||[],fetchedAt:Date.now()}));return;}console.log(JSON.stringify({error:res?.data?.msg||"查询 CodeBuddy 额度失败"}));}catch(err){console.log(JSON.stringify({error:err.message||String(err)}));}})();';
 
     try {
       const res = await ctx.bridge.invoke("plugin_exec_run", {
@@ -1147,17 +1164,17 @@ export default function activate(ctx) {
     gemini: {
       name: "Gemini", detail: "Antigravity 配额", icon: GeminiIcon,
       fetch: fetchGeminiQuota,
-      render: (data, cfg) => renderModelCards("Gemini", GeminiIcon, data, cfg),
+      render: renderGeminiCards,
     },
     codex: {
       name: "Codex", detail: "ChatGPT 订阅配额", icon: OpenAiIcon,
       fetch: fetchCodexQuota,
-      render: (data, cfg) => renderModelCards("Codex (ChatGPT)", OpenAiIcon, data, cfg),
+      render: renderCodexCards,
     },
     codebuddy: {
       name: "CodeBuddy", detail: "账号积分", icon: CodeBuddyIcon,
       fetch: fetchCodeBuddyQuota,
-      render: (data, cfg) => renderCodeBuddyCards("CodeBuddy", CodeBuddyIcon, data, cfg),
+      render: renderCodeBuddyCards,
     },
     opencode: {
       name: "OpenCode", detail: "Go 配额与 Console 预算", icon: OpenCodeIcon,
@@ -1332,534 +1349,117 @@ export default function activate(ctx) {
     return state;
   }
 
-  // ── 单模型指标卡片渲染辅助 ──────────────────────────────────────────────────
-  function renderModelCards(title, BrandIcon, modelData, config) {
-    if (!modelData || modelData.error) {
-      return h(
-        "div",
-        {
-          className: "gqc-popover-card",
-          style: {
-            minHeight: "220px",
-            display: "flex",
-            flexDirection: "column",
-            justifyContent: "center",
-            alignItems: "center",
-            textAlign: "center",
-            gap: "8px",
-          },
-        },
-        h(
-          "div",
-          { style: { display: "flex", alignItems: "center", gap: "6px", fontWeight: 600 } },
-          h(BrandIcon, { size: 16 }),
-          h("span", null, title)
-        ),
-        h(
-          "div",
-          { style: { color: "var(--color-text-tertiary, #a1a1aa)", fontSize: "11px", maxWidth: "260px" } },
-          modelData && modelData.error ? modelData.error : "暂无配额数据"
-        )
-      );
-    }
+  // 订阅额度共用单周期圆环和多周期列表。缺失的周期不占位。
+  function formatPercent(value) {
+    return Number.isFinite(value) ? Number(value.toFixed(1)) + "%" : "未知";
+  }
 
-    const weekly = modelData.weekly;
-    const h5 = modelData.h5;
-
-    const weeklyTone = weekly ? getStatusTone(weekly.remaining, config && config.warningThreshold) : "safe";
-    const weeklyColor = getToneColor(weeklyTone);
-
-    const h5Tone = h5 ? getStatusTone(h5.remaining, config && config.warningThreshold) : "safe";
-    const h5Color = getToneColor(h5Tone);
-
-    return h(
-      "div",
-      { style: { display: "flex", flexDirection: "column", gap: "8px" } },
-      // 头部账号
-      h(
-        "div",
-        {
-          style: {
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            fontSize: "11px",
-            color: "var(--color-text-secondary, #71717a)",
-          },
-        },
-        h(
-          "div",
-          { style: { display: "flex", alignItems: "center", gap: "5px" } },
-          h(BrandIcon, { size: 14 }),
-          h("span", { style: { fontWeight: 600, color: "var(--color-text-primary, #18181b)" } }, title),
-          modelData.planType
-            ? h(
-                "span",
-                {
-                  style: {
-                    padding: "1px 4px",
-                    borderRadius: "3px",
-                    fontSize: "9.5px",
-                    fontWeight: 600,
-                    background: "rgba(16, 185, 129, 0.12)",
-                    color: "#059669",
-                  },
-                },
-                modelData.planType
-              )
-            : title.includes("Gemini")
-              ? h(
-                  "span",
-                  {
-                    style: {
-                      padding: "1px 4px",
-                      borderRadius: "3px",
-                      fontSize: "9.5px",
-                      fontWeight: 600,
-                      background: "rgba(2, 132, 199, 0.12)",
-                      color: "#0284c7",
-                    },
-                  },
-                  modelData.source === "omp" ? "Antigravity (OMP)" : "Antigravity (AGY)"
-                )
-              : null
-        ),
-        h(
-          "span",
-          {
-            style: {
-              fontSize: "11px",
-              color: "var(--color-text-secondary, #71717a)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              maxWidth: "160px",
-            },
-          },
-          modelData.email || ""
-        )
-      ),
-      modelData.refreshError
-        ? h(
-            "div",
-            {
-              title: modelData.refreshError,
-              style: {
-                color: "#b45309",
-                fontSize: "10px",
-                lineHeight: "1.3",
-                marginTop: "-4px",
-              },
-            },
-            "刷新失败，当前显示上次成功的额度"
-          )
-        : null,
-      // 7D 周限卡片
-      h(
-        "div",
-        { className: "gqc-popover-card" },
-        h(
-          "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline" } },
-          h(
-            "span",
-            { style: { fontWeight: 600, fontSize: "11.5px", color: "var(--color-text-primary, #18181b)" } },
-            "每周总限额 (7D)"
-          ),
-          h(
-            "span",
-            { style: { fontSize: "17px", fontWeight: 700, color: weeklyColor } },
-            weekly ? `${weekly.remaining}%` : "--"
-          )
-        ),
-        h(
-          "div",
-          { className: "gqc-progress-track" },
-          h("div", {
-            className: "gqc-progress-bar",
-            style: {
-              width: `${weekly ? Math.max(0, Math.min(100, weekly.remaining)) : 0}%`,
-              backgroundColor: weeklyColor,
-            },
-          })
-        ),
-        h(
-          "div",
-          {
-            style: {
-              display: "grid",
-              gridTemplateColumns: "1fr 1fr",
-              gap: "4px 8px",
-              fontSize: "11px",
-              color: "var(--color-text-secondary, #71717a)",
-            },
-          },
-          h("div", null, "已用: ", h("b", { style: { color: "var(--color-text-primary, #18181b)" } }, weekly ? `${weekly.used}%` : "--")),
-          h("div", null, "周期: 7 天"),
-          h(
-            "div",
-            { style: { gridColumn: "1 / -1" } },
-            "重置倒计时: ",
-            h("b", { style: { color: "var(--color-text-primary, #18181b)" } }, weekly ? formatResetTime(weekly.resetsAt) : "--"),
-            weekly && weekly.resetsAt ? ` (${formatExactDate(weekly.resetsAt)})` : ""
-          )
-        )
-      ),
-
-      // 5H 短周期限额卡片
-      h(
-        "div",
-        { className: "gqc-popover-card" },
-        h(
-          "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline" } },
-          h(
-            "span",
-            { style: { fontWeight: 600, fontSize: "11.5px", color: "var(--color-text-primary, #18181b)" } },
-            "5 小时短周期 (5H)"
-          ),
-          h(
-            "span",
-            { style: { fontSize: "16px", fontWeight: 700, color: h5Color } },
-            h5 ? `${h5.remaining}%` : "--"
-          )
-        ),
-        h(
-          "div",
-          { className: "gqc-progress-track" },
-          h("div", {
-            className: "gqc-progress-bar",
-            style: {
-              width: `${h5 ? Math.max(0, Math.min(100, h5.remaining)) : 0}%`,
-              backgroundColor: h5Color,
-            },
-          })
-        ),
-        h(
-          "div",
-          {
-            style: {
-              display: "flex",
-              justifyContent: "space-between",
-              fontSize: "11px",
-              color: "var(--color-text-secondary, #71717a)",
-            },
-          },
-          h("span", null, "已用: ", h("b", { style: { color: "var(--color-text-primary, #18181b)" } }, h5 ? `${h5.used}%` : "--")),
-          h(
-            "span",
-            null,
-            "重置倒计时: ",
-            h("b", { style: { color: "var(--color-text-primary, #18181b)" } }, h5 ? formatResetTime(h5.resetsAt) : "--")
-          )
-        )
-      ),
-
-      // 额度券或扩展能力辅助提示条 (统一各看板高度与结构节奏)
-      modelData.resetCredits !== undefined
-        ? h(
-            "div",
-            { className: "gqc-aux-strip is-codex" },
-            h("span", { className: "gqc-aux-label" }, "🎟️ 月度额度重置券:"),
-            h("b", null, `${modelData.resetCredits} 次可用`)
-          )
-        : modelData.p3Weekly
-          ? h(
-              "div",
-              { className: "gqc-aux-strip is-gemini" },
-              h("span", { className: "gqc-aux-label" }, "🤖 第三方模型周限 (Claude/GPT):"),
-              h("b", null, `${modelData.p3Weekly.remaining}% 可用`)
-            )
-          : modelData.projectId
-            ? h(
-                "div",
-                { className: "gqc-aux-strip is-gemini" },
-                h("span", { className: "gqc-aux-label" }, "🏢 关联云项目 (Project):"),
-                h("b", null, modelData.projectId)
-              )
-            : h(
-                "div",
-                { className: "gqc-aux-strip is-default" },
-                h("span", { className: "gqc-aux-label" }, "⚡ 配额调度机制:"),
-                h("b", null, "5H 平滑突发 · 7D 周限保护")
-              )
+  function renderReset(resetsAt, compact = false) {
+    const ts = normalizeTimestamp(resetsAt);
+    if (!ts) return h("span", { className: "gqc-quota-muted" }, "暂未提供重置时间");
+    const date = formatExactDate(ts);
+    const countdown = formatResetTime(ts);
+    return h("span", { className: "gqc-reset" + (compact ? " is-inline" : ""), title: date },
+      h("span", null, ts > Date.now() ? countdown + "后重置" : "即将重置"),
+      h("span", { className: "gqc-quota-muted" }, compact ? date.slice(5) : date),
     );
   }
 
-  // ── CodeBuddy 账号积分指标卡片渲染辅助 ─────────────────────────────────────
-  function renderCodeBuddyCards(title, BrandIcon, modelData, config) {
-    if (!modelData || modelData.error) {
-      return h(
-        "div",
-        {
-          className: "gqc-popover-card",
-          style: {
-            minHeight: "220px",
-            display: "flex",
-            flexDirection: "column",
-            justifyContent: "center",
-            alignItems: "center",
-            textAlign: "center",
-            gap: "8px",
-          },
-        },
-        h(
-          "div",
-          { style: { display: "flex", alignItems: "center", gap: "6px", fontWeight: 600 } },
-          h(BrandIcon, { size: 16 }),
-          h("span", null, title)
-        ),
-        h(
-          "div",
-          { style: { color: "var(--color-text-tertiary, #a1a1aa)", fontSize: "11px", maxWidth: "260px" } },
-          modelData && modelData.error ? modelData.error : "暂无 CodeBuddy 积分数据"
-        )
-      );
-    }
-
-    const isUnlimited = modelData.limitNum === -1;
-    const tone = isUnlimited ? "safe" : getStatusTone(modelData.remainingPercent, config && config.warningThreshold);
-    const color = getToneColor(tone);
-
-    function formatNumber(num) {
-      if (typeof num !== "number") return "--";
-      return num.toLocaleString("zh-CN", { maximumFractionDigits: 1 });
-    }
-
-    let typeLabel = "CodeBuddy";
-    if (modelData.accountType) {
-      const t = String(modelData.accountType).toLowerCase();
-      if (t === "ultimate") typeLabel = "旗舰版";
-      else if (t === "pro") typeLabel = "专业版";
-      else if (t === "personal") typeLabel = "个人版";
-      else typeLabel = modelData.accountType;
-    }
-
-    const accountSubtitle = [
-      modelData.userName,
-      modelData.enterpriseName,
-    ].filter(Boolean).join(" · ");
-
-    let cycleProgressPct = 0;
-    if (modelData.cycleStartTime && modelData.cycleEndTime) {
-      try {
-        const s = new Date(modelData.cycleStartTime.replace(/-/g, "/")).getTime();
-        const e = new Date(modelData.cycleEndTime.replace(/-/g, "/")).getTime();
-        const n = Date.now();
-        if (e > s) {
-          cycleProgressPct = Math.max(0, Math.min(100, Math.round(((n - s) / (e - s)) * 100)));
-        }
-      } catch (_) {}
-    }
-
-    return h(
-      "div",
-      { style: { display: "flex", flexDirection: "column", gap: "8px" } },
-      // 头部账号
-      h(
-        "div",
-        {
-          style: {
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            fontSize: "11px",
-            color: "var(--color-text-secondary, #71717a)",
-          },
-        },
-        h(
-          "div",
-          { style: { display: "flex", alignItems: "center", gap: "5px" } },
-          h(BrandIcon, { size: 14 }),
-          h("span", { style: { fontWeight: 600, color: "var(--color-text-primary, #18181b)" } }, title),
-          h(
-            "span",
-            {
-              style: {
-                padding: "1px 5px",
-                borderRadius: "3px",
-                fontSize: "9.5px",
-                fontWeight: 600,
-                background: "rgba(46, 169, 157, 0.12)",
-                color: "#2ea99d",
-              },
-            },
-            typeLabel
-          )
-        ),
-        h(
-          "span",
-          {
-            style: {
-              fontSize: "11px",
-              color: "var(--color-text-secondary, #71717a)",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              maxWidth: "180px",
-            },
-          },
-          accountSubtitle || modelData.uid || ""
-        )
+  function renderMeter(label, remaining, config, ring = false) {
+    const color = getToneColor(getStatusTone(remaining, config.warningThreshold));
+    const props = { role: "meter", "aria-label": label + "剩余", "aria-valuemin": 0,
+      "aria-valuemax": 100, "aria-valuenow": remaining };
+    if (!ring) return h("div", { ...props, className: "gqc-progress-track" },
+      h("div", { className: "gqc-progress-bar", style: { width: remaining + "%", background: color } }),
+    );
+    return h("div", { ...props, className: "gqc-quota-ring" },
+      h("svg", { viewBox: "0 0 100 100", fill: "none", strokeWidth: 7, "aria-hidden": true },
+        h("circle", { cx: 50, cy: 50, r: 45, stroke: "currentColor", opacity: 0.1 }),
+        h("circle", { cx: 50, cy: 50, r: 45, pathLength: 100, transform: "rotate(-90 50 50)",
+          stroke: color, strokeDasharray: remaining + " 100", strokeLinecap: remaining ? "round" : "butt" }),
       ),
-      modelData.refreshError
-        ? h(
-            "div",
-            {
-              title: modelData.refreshError,
-              style: {
-                color: "#b45309",
-                fontSize: "10px",
-                lineHeight: "1.3",
-                marginTop: "-4px",
-              },
-            },
-            "刷新失败，当前显示上次成功的额度"
-          )
-        : null,
-
-      // 1. 月度可用积分卡片 (结构与每周总限额卡片严格对齐)
-      h(
-        "div",
-        { className: "gqc-popover-card" },
-        h(
-          "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline" } },
-          h(
-            "span",
-            { style: { fontWeight: 600, fontSize: "11.5px", color: "var(--color-text-primary, #18181b)" } },
-            "本月可用积分 (Monthly)"
-          ),
-          h(
-            "span",
-            { style: { fontSize: "17px", fontWeight: 700, color } },
-            isUnlimited ? "不限额" : `${modelData.remainingPercent}%`
-          )
-        ),
-        h(
-          "div",
-          { className: "gqc-progress-track" },
-          h("div", {
-            className: "gqc-progress-bar",
-            style: {
-              width: `${isUnlimited ? 100 : Math.max(0, Math.min(100, modelData.remainingPercent))}%`,
-              backgroundColor: color,
-            },
-          })
-        ),
-        h(
-          "div",
-          {
-            style: {
-              display: "grid",
-              gridTemplateColumns: "1fr 1fr",
-              gap: "4px 8px",
-              fontSize: "11px",
-              color: "var(--color-text-secondary, #71717a)",
-            },
-          },
-          h(
-            "div",
-            null,
-            "剩余: ",
-            h("b", { style: { color: "var(--color-text-primary, #18181b)" } }, isUnlimited ? "无限制" : `${formatNumber(modelData.left)} 积分`)
-          ),
-          h(
-            "div",
-            null,
-            "已用: ",
-            h("b", { style: { color: "var(--color-text-primary, #18181b)" } }, `${formatNumber(modelData.used)} 积分`)
-          ),
-          h(
-            "div",
-            null,
-            "总额: ",
-            h("b", { style: { color: "var(--color-text-primary, #18181b)" } }, isUnlimited ? "无限制" : `${formatNumber(modelData.limitNum)} 积分`)
-          ),
-          h(
-            "div",
-            null,
-            "已用占比: ",
-            h("b", { style: { color: "var(--color-text-primary, #18181b)" } }, `${modelData.usedPercent}%`)
-          )
-        )
-      ),
-
-      // 2. 结算周期与重置卡片 (结构与 5H 短周期卡片严格对齐)
-      h(
-        "div",
-        { className: "gqc-popover-card" },
-        h(
-          "div",
-          { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline" } },
-          h(
-            "span",
-            { style: { fontWeight: 600, fontSize: "11.5px", color: "var(--color-text-primary, #18181b)" } },
-            "结算周期与重置 (Cycle)"
-          ),
-          h(
-            "span",
-            { style: { fontSize: "13px", fontWeight: 700, color: "#2ea99d" } },
-            modelData.resetsAt ? formatResetTime(modelData.resetsAt) : "月度结算"
-          )
-        ),
-        h(
-          "div",
-          { className: "gqc-progress-track" },
-          h("div", {
-            className: "gqc-progress-bar",
-            style: {
-              width: `${cycleProgressPct || 100}%`,
-              backgroundColor: "#2ea99d",
-            },
-          })
-        ),
-        h(
-          "div",
-          {
-            style: {
-              display: "flex",
-              justifyContent: "space-between",
-              fontSize: "11px",
-              color: "var(--color-text-secondary, #71717a)",
-            },
-          },
-          h(
-            "span",
-            null,
-            "周期: ",
-            h(
-              "b",
-              { style: { color: "var(--color-text-primary, #18181b)" } },
-              modelData.cycleStartTime && modelData.cycleEndTime
-                ? `${modelData.cycleStartTime.slice(5, 10)} ~ ${modelData.cycleEndTime.slice(5, 10)}`
-                : "自然月"
-            )
-          ),
-          h(
-            "span",
-            null,
-            "重置时间: ",
-            h(
-              "b",
-              { style: { color: "var(--color-text-primary, #18181b)" } },
-              modelData.resetsAt ? formatExactDate(modelData.resetsAt) : "--"
-            )
-          )
-        )
-      ),
-
-      // 3. 账号权益状态条 (结构与月度重置券条严格对齐)
-      h(
-        "div",
-        { className: "gqc-aux-strip is-codebuddy" },
-        h("span", { className: "gqc-aux-label" }, "🎫 账号权益:"),
-        h("b", null, `${typeLabel} · 专享高并发与优先通道`)
-      )
+      h("strong", null, formatPercent(remaining)),
+      h("span", { className: "gqc-quota-muted" }, "剩余"),
     );
   }
 
-  // ── GitHub 风格日历用量热力图组件 ──────────────────────────────────────────
+  function renderPeriods(windows, config, footer) {
+    if (!windows.length) return h("div", { className: "gqc-quota-empty" }, "暂未获取到可用额度，请稍后刷新。");
+    const single = windows.length === 1;
+    const density = windows.length >= 3 ? " is-compact" : "";
+    return h("div", { className: "gqc-popover-card gqc-periods" + density },
+      windows.map(({ id, label, remaining, used, resetsAt }) => {
+        const meter = renderMeter(label, remaining, config, single);
+        const usedText = h("span", { className: "gqc-quota-muted" }, "已用 " + formatPercent(used));
+        if (single) return h("div", { className: "gqc-single-meter", key: id }, meter,
+          h("div", { className: "gqc-single-info" },
+            h("strong", null, label), usedText, renderReset(resetsAt),
+          ),
+        );
+        return h("div", { className: "gqc-period", key: id },
+          h("div", { className: "gqc-quota-metric" },
+            h("strong", null, label),
+            h("strong", { className: "gqc-period-value", style: {
+              color: getToneColor(getStatusTone(remaining, config.warningThreshold)),
+            } }, "剩余 " + formatPercent(remaining)),
+          ),
+          meter,
+          h("div", { className: "gqc-quota-metric gqc-period-meta" }, usedText, renderReset(resetsAt, true)),
+        );
+      }),
+      footer,
+    );
+  }
+
+  function renderCodexCards(data, config) {
+    const { weekly, h5 } = codexQuotaView(data);
+    const credits = data.resetCredits;
+    return renderPeriods([
+      weekly && { ...weekly, id: "weekly", label: "每周额度" },
+      h5 && { ...h5, id: "rolling", label: "5 小时额度" },
+    ].filter(Boolean), config,
+      Number.isFinite(credits) && h("div", { className: "gqc-quota-metric gqc-card-footer gqc-quota-muted" },
+        h("span", null, "月度重置券"),
+        credits > 0 ? h("strong", { className: "gqc-credit-value" }, credits + " 次可用") : h("span", null, "暂无可用"),
+      ),
+    );
+  }
+
+  function renderGeminiCards(data, config) {
+    const { weekly, h5, p3Weekly, p35h, projectId } = data;
+    return renderPeriods([
+      weekly && { ...weekly, id: "weekly", label: "Gemini 周限" },
+      h5 && { ...h5, id: "rolling", label: "Gemini 5 小时" },
+      p3Weekly && { ...p3Weekly, id: "p3Weekly", label: "第三方模型周限" },
+      p35h && { ...p35h, id: "p35h", label: "第三方模型 5 小时" },
+    ].filter(Boolean), config, projectId && h("div", { className: "gqc-card-footer gqc-quota-muted" }, "云项目 · " + projectId));
+  }
+
+  function renderCodeBuddyCards(data, config) {
+    const { total, unlimited, remaining, used, left } = codeBuddyQuotaView(data);
+    const number = (n) => n.toLocaleString("zh-CN", { maximumFractionDigits: 1 });
+    const cycle = typeof data.cycleStartTime === "string" && typeof data.cycleEndTime === "string"
+      ? data.cycleStartTime.slice(0, 10) + " 至 " + data.cycleEndTime.slice(0, 10) : null;
+    return h("div", { className: "gqc-popover-card gqc-periods gqc-billing" },
+      h("div", { className: "gqc-balance" },
+        h("span", { className: "gqc-quota-muted" }, "本月剩余积分"),
+        h("strong", null, unlimited ? "不限额" : left === null ? "暂无余额数据" : number(left)),
+        remaining !== null && renderMeter("本月积分", remaining, config),
+        (used !== null || total !== null) && h("div", { className: "gqc-quota-metric" },
+          used !== null && h("span", null, "已用 " + number(used)),
+          total !== null && h("span", null, "总额 " + number(total)),
+          remaining !== null && h("strong", null, "剩余 " + formatPercent(remaining)),
+        ),
+        Array.isArray(data.packages) && h("span", { className: "gqc-quota-muted" },
+          data.packages.length ? "已获取 " + data.packages.length + " 个资源包，未提供汇总额度。" : "未查询到可用的资源包。"),
+      ),
+      (cycle || data.resetsAt) && h("div", { className: "gqc-card-footer gqc-quota-stack" },
+        cycle && h("span", { className: "gqc-quota-muted" }, "结算周期  " + cycle),
+        data.resetsAt && renderReset(data.resetsAt, true),
+      ),
+    );
+  }
+
   function renderCalendarHeatmap(heatmapData) {
     const rawData = heatmapData || {};
     const now = new Date();
@@ -2260,33 +1860,19 @@ export default function activate(ctx) {
   }
   // ── 弹出详情弹框组件 (单模型看板 Popover Modal) ───────────────────────────
   function renderQuotaWindows(data, config) {
-    return h("div", { className: "gqc-quota-stack" },
-      data.windows.map((window) => {
-        const remaining = Math.round(window.remaining);
-        return h("div", { key: window.id, className: "gqc-popover-card" },
-          h("div", { className: "gqc-quota-metric" },
-            h("strong", null, window.label),
-            h("strong", { style: { color: getToneColor(getStatusTone(remaining, config.warningThreshold)) } }, remaining + "%"),
-          ),
-          h("div", { className: "gqc-progress-track", role: "progressbar",
-            "aria-label": window.label + "剩余", "aria-valuenow": remaining },
-            h("div", { className: "gqc-progress-bar", style: {
-              width: remaining + "%", background: getToneColor(getStatusTone(remaining, config.warningThreshold)),
-            } }),
-          ),
-          h("span", { className: "gqc-quota-muted" }, window.resetsAt
-            ? "重置于 " + formatExactDate(window.resetsAt)
-            : "暂未提供重置时间"),
-        );
-      }),
-      data.budgets?.length > 0 && h("div", { className: "gqc-popover-card" },
+    return h("div", { className: "gqc-quota-stack gqc-window-group" },
+      data.windows.length > 0 && renderPeriods(data.windows, config),
+      data.budgets?.length > 0 && h("div", { className: "gqc-popover-card gqc-budgets" },
         h("strong", null, "Console 预算"),
-        data.budgets.map((budget) => h("div", { key: budget.id, className: "gqc-quota-metric" },
-          h("span", null, budget.modelScoped ? "单模型预算" : "预算组",
-            budget.resetsAt ? " · " + formatExactDate(budget.resetsAt) + " 重置" : ""),
-          h("strong", null, budget.modelScoped
-            ? "每模型 " + formatUsd(budget.limit)
-            : formatUsd(budget.spent) + " / " + formatUsd(budget.limit)),
+        data.budgets.map((budget) => h("div", { key: budget.id, className: "gqc-budget" },
+          h("div", { className: "gqc-quota-metric" },
+            h("span", null, budget.modelScoped ? "每模型上限" : "预算上限"),
+            h("strong", null, formatUsd(budget.limit)),
+          ),
+          h("div", { className: "gqc-quota-metric gqc-quota-muted" },
+            h("span", null, "已用 " + formatUsd(budget.spent)),
+            budget.resetsAt && h("span", null, formatExactDate(budget.resetsAt) + " 重置"),
+          ),
         )),
       ),
     );
@@ -2297,14 +1883,14 @@ export default function activate(ctx) {
   }
 
   function renderGrokCards(data) {
-    return h("div", { className: "gqc-quota-stack" },
+    return h("div", { className: "gqc-popover-card gqc-periods gqc-billing" },
       [["预付余额", data.balance], ["后付费月度上限", data.postpaidLimit]].map(([label, value]) =>
-        h("div", { key: label, className: "gqc-popover-card gqc-quota-metric" },
-          h("strong", null, label),
-          h("strong", null, value === null ? "不可用" : formatUsd(value)),
+        Number.isFinite(value) && h("div", { key: label, className: "gqc-balance" },
+          h("span", { className: "gqc-quota-muted" }, label),
+          h("strong", null, formatUsd(value)),
         ),
       ),
-      data.notice && h("p", { className: "gqc-quota-message", role: "status" }, data.notice),
+      data.notice && h("p", { className: "gqc-quota-muted", role: "status" }, data.notice),
     );
   }
 
@@ -2438,22 +2024,37 @@ export default function activate(ctx) {
 
   function ServiceDetail({ id, data, loading, connected, config }) {
     const service = services[id];
-    if (!service.connect) return service.render(data, config);
-    const connection = connections.get(id);
-    const fallback = connected && data?.error && connection?.detected;
-    return h("div", { className: "gqc-quota-stack", "aria-busy": loading },
-      id === "grok" && h("p", { className: "gqc-quota-muted" }, "这里显示 xAI API 团队额度。个人订阅可在「管理展示」中选择 Grok 订阅。"),
-      (fallback || !connected) && h(ConnectService, { id, loading }),
-      connected && !data && loading && h("p", { className: "gqc-quota-muted", role: "status" }, "正在查询…"),
-      connected && data?.error && h("p", { role: "alert", className: "gqc-quota-message" }, data.error),
-      connected && data?.refreshError && h("p", { role: "status", className: "gqc-quota-message" }, "刷新失败，保留上次数据。 " + data.refreshError),
-      connected && data && !data.error && service.render(data, config),
-      connected && !fallback && h("div", { className: "gqc-service-actions" },
-        h("button", { type: "button", className: "gqc-service-button", onClick: () => {
+    const fallback = connected && data?.error && connections.get(id)?.detected;
+    const needsConnection = service.connect && (!connected || fallback);
+    let badge;
+    let account = data?.email;
+    if (id === "codex" && data?.planType !== "CODEX") badge = codexQuotaView(data ?? {}).plan;
+    if (id === "gemini" && data?.source) badge = "Antigravity · " + data.source.toUpperCase();
+    if (id === "codebuddy" && data) {
+      const plans = { ultimate: "旗舰版", pro: "专业版", personal: "个人版" };
+      badge = plans[String(data.accountType).toLowerCase()] ?? data.accountType;
+      account = [data.userName, data.enterpriseName].filter(Boolean).join(" · ");
+    }
+    return h("div", { className: "gqc-quota-stack gqc-service-detail", "aria-busy": loading },
+      h("div", { className: "gqc-account" },
+        h(service.icon, { size: 15 }),
+        h("strong", null, id === "grok" ? "xAI API 团队" : service.name),
+        badge && h("span", { className: "gqc-plan" }, badge),
+        account && h("span", { title: account, className: "gqc-quota-muted" }, account),
+        connected && !fallback && h("button", { type: "button", className: "gqc-service-button", onClick: () => {
           if (service.autoLocal) probeOpenCode = false;
           disconnectService(id);
           notifySubscribers();
-        } }, data?.error ? "重新连接" : "断开连接")),
+        } }, data?.error ? "重新连接" : "断开连接"),
+      ),
+      needsConnection && id === "grok" && h("p", { className: "gqc-quota-muted" }, "个人订阅请在「管理展示」中选择 Grok 订阅。"),
+      needsConnection && h("div", { className: "gqc-connect" }, h(ConnectService, { id, loading })),
+      data?.error && h("p", { role: "alert", className: "gqc-quota-message" }, data.error),
+      !needsConnection && !data && h("div", { className: "gqc-quota-empty", role: "status" },
+        loading ? "正在查询…" : "暂无配额数据，点击刷新获取。"),
+      data?.refreshError && h("p", { title: data.refreshError, role: "status", className: "gqc-refresh-error" },
+        "刷新失败，当前显示上次成功的额度"),
+      !needsConnection && data && !data.error && service.render(data, config),
     );
   }
 
@@ -2497,6 +2098,28 @@ export default function activate(ctx) {
     const [usageRange, setUsageRange] = useState("today");
     const [selectedUsageProvider, setSelectedUsageProvider] = useState("全部");
     const tabGroupId = useId();
+    const panelRef = useRef(null);
+
+    // 各页签共用一个网格单元。查询或展开表单后，保留本次打开期间的最大高度。
+    useEffect(() => {
+      const panel = panelRef.current;
+      if (!panel || viewMode !== "quota") return;
+      function fit() {
+        if (!panel.classList.contains("is-quota")) return;
+        const height = panel.offsetHeight;
+        if (!height) return;
+        panel.style.setProperty("--gqc-quota-height", height + "px");
+        panel.style.setProperty("--gqc-quota-scale", Math.min(1, Math.max(1, window.innerHeight - 48) / height));
+      }
+      fit();
+      const observer = typeof ResizeObserver === "function" ? new ResizeObserver(fit) : null;
+      observer?.observe(panel);
+      window.addEventListener("resize", fit);
+      return () => {
+        observer?.disconnect();
+        window.removeEventListener("resize", fit);
+      };
+    }, [viewMode]);
     const selectedTab = useRef(null);
     const manageButton = useRef(null);
     const forceFocusManage = useRef(false);
@@ -2549,7 +2172,7 @@ export default function activate(ctx) {
 
     return h("div", null,
       h("div", { className: "gqc-popover-backdrop", onClick: (event) => { event.stopPropagation(); onClose(); } }),
-      h("div", { className: "gqc-popover " + (viewMode === "usage" ? "is-usage" : "is-quota"),
+      h("div", { ref: panelRef, className: "gqc-popover " + (viewMode === "usage" ? "is-usage" : "is-quota"),
         role: "dialog", "aria-label": managing ? "管理展示" : "AI 配额与用量", onClick: (event) => event.stopPropagation() },
         h("div", { className: "gqc-quota-header" },
           h("strong", null, managing ? "管理展示" : viewMode === "usage" ? "AI 使用与成本" : "AI 配额"),
@@ -2594,12 +2217,12 @@ export default function activate(ctx) {
                   h("button", { ref: manageButton, type: "button", className: "gqc-service-button",
                     onClick: () => setManaging(true), disabled: !initialized }, "管理展示"),
                 ),
-                service ? visibleServices.map((id) => h("div", {
+                service ? h("div", { className: "gqc-panels" }, visibleServices.map((id) => h("div", {
                   key: id, id: tabGroupId + "-panel-" + id, role: "tabpanel",
-                  "aria-labelledby": tabGroupId + "-tab-" + id, hidden: id !== selectedId, tabIndex: 0,
-                }, id === selectedId && h(ServiceDetail, {
-                  id, data: modelData, loading: serviceLoading, config, connected: connectedIds.includes(id),
-                }))) : h("div", { className: "gqc-quota-empty" },
+                  "aria-labelledby": tabGroupId + "-tab-" + id, "aria-hidden": id !== selectedId, tabIndex: id === selectedId ? 0 : -1,
+                }, h(ServiceDetail, {
+                  id, data: data?.[id], loading: pendingIds.includes(id), config, connected: connectedIds.includes(id),
+                })))) : h("div", { className: "gqc-quota-empty" },
                   h("strong", null, initialized ? "还没有展示的服务" : "正在读取展示设置…"),
                   initialized && h("span", { className: "gqc-quota-muted" }, "通过「管理展示」选择要关注的服务。"),
                 ),
@@ -2620,22 +2243,26 @@ export default function activate(ctx) {
       if (Number.isFinite(data.postpaidLimit)) return { label: "月限", display: formatUsd(data.postpaidLimit) };
       return null;
     }
-    if (Array.isArray(data.windows)) {
-      const meter = data.windows.find((item) => item.id === "weekly" || item.id === "seven_day") ?? data.windows[0];
-      return meter ? { label: meter.shortLabel, display: Math.round(meter.remaining) + "%", percent: meter.remaining } : null;
-    }
     if (id === "codebuddy") {
-      if (data.limitNum === -1) return { label: "积分", display: "不限" };
-      if (!Number.isFinite(data.remainingPercent)) return null;
-      return { label: "积分", display: data.remainingPercent + "%", percent: data.remainingPercent };
+      const { unlimited, remaining } = codeBuddyQuotaView(data);
+      if (unlimited) return { label: "积分", display: "不限" };
+      return remaining === null ? null : { label: "积分", display: formatPercent(remaining), percent: remaining };
     }
-    const weekly = data.weekly ?? data.h5;
-    if (!weekly) return null;
-    if (mode !== "weekly_only" && data.weekly && data.h5 && mode !== "all") {
-      return { label: "7D", display: weekly.remaining + "%", secondary: data.h5.remaining + "%",
-        percent: Math.min(weekly.remaining, data.h5.remaining) };
+    if (id === "codex") data = codexQuotaView(data);
+    const windows = data.windows ?? [];
+    const weekly = data.weekly ?? windows.find((item) => item.kind === "weekly" || item.id === "weekly" || item.id === "seven_day");
+    const h5 = data.h5 ?? windows.find((item) => item.shortLabel === "5H");
+    const meter = weekly ?? h5 ?? windows[0];
+    if (!meter) {
+      if (data.budgets?.length) return { label: "预算", display: data.budgets.length + " 项" };
+      return null;
     }
-    return { label: data.weekly ? "7D" : "5H", display: weekly.remaining + "%", percent: weekly.remaining };
+    const secondary = mode !== "weekly_only" && mode !== "all" && weekly && h5 && h5 !== weekly ? h5.remaining : null;
+    return {
+      label: meter.shortLabel ?? (weekly ? "7D" : "5H"),
+      display: formatPercent(meter.remaining), percent: meter.remaining,
+      secondary: secondary === null ? null : formatPercent(secondary), secondaryPercent: secondary,
+    };
   }
 
   function StatusBarChip() {
@@ -2663,14 +2290,14 @@ export default function activate(ctx) {
       services[id].name + " " + label + " " + display + (secondary ? "，5H " + secondary : ""));
     if (candidates.some((id) => data?.[id]?.refreshError)) names.push("显示上次成功数据");
     const title = [...names, "打开 AI 配额与用量"].join(" · ");
-    const low = candidates.some((id) => {
-      const percent = quotaSummary(id, data?.[id], mode)?.percent;
-      return Number.isFinite(percent) && percent < (config.warningThreshold ?? 20);
-    });
+    function chipClass(percent) {
+      const tone = Number.isFinite(percent) ? getStatusTone(percent, config.warningThreshold) : "safe";
+      return "gqc-chip-val" + (tone === "safe" ? "" : " is-" + tone);
+    }
 
     return h("div", { className: "gqc-status-anchor" },
       h("button", { ref: chipRef, type: "button", title, "aria-label": title, "aria-haspopup": "dialog",
-        "aria-expanded": showPopover, className: "gqc-status-chip" + (showPopover ? " is-active" : "") + (low ? " is-low" : ""),
+        "aria-expanded": showPopover, className: "gqc-status-chip" + (showPopover ? " is-active" : ""),
         onClick: (event) => {
           event.stopPropagation();
           if (!showPopover) probeLocalService(resolveService(visibleServices, state.preferredService, initialService));
@@ -2680,12 +2307,12 @@ export default function activate(ctx) {
           h(initialService ? services[initialService].icon : QuotaIcon, { size: 12 }),
           initialService ? services[initialService].name : "AI 配额",
         ),
-        summaries.map(({ id, label, display, secondary }) => h("span", { key: id, className: "gqc-chip-group" },
+        summaries.map(({ id, label, display, secondary, percent, secondaryPercent }) => h("span", { key: id, className: "gqc-chip-group" },
           h(services[id].icon, { size: 12 }),
           h("span", { className: "gqc-chip-label" }, label),
-          h("span", { className: "gqc-chip-val" }, display),
+          h("span", { className: chipClass(percent) }, display),
           secondary && h("span", { className: "gqc-chip-label" }, "5H"),
-          secondary && h("span", { className: "gqc-chip-val" }, secondary),
+          secondary && h("span", { className: chipClass(secondaryPercent) }, secondary),
         )),
         candidates.length > 2 && h("span", { className: "gqc-chip-label" }, "+" + (candidates.length - 2)),
       ),

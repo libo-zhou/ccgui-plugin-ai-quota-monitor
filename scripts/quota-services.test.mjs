@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fetchOpenCodeLimits, fetchGrokBilling, fetchOpenCodeGo, fetchGlmQuota, fetchKimiQuota, fetchHostQuota, normalizeVisibleServices, resolveService } from "../src/quota-services.js";
+import { codeBuddyQuotaView, geminiMeters, codexQuotaView, fetchOpenCodeLimits, fetchGrokBilling, fetchOpenCodeGo, fetchGlmQuota, fetchKimiQuota, fetchHostQuota, normalizeVisibleServices, parseCodexQuota, resolveService } from "../src/quota-services.js";
 
 const respond = (status, value) => ({ status, body: JSON.stringify(value) });
 
@@ -17,6 +17,111 @@ test("旧偏好选了四家以上时，按原顺序保留前三个有效服务",
   const ids = ["gemini", "codex", "codebuddy", "opencode", "grok", "claude"];
   const legacy = ["grok", "unknown", "opencode", "grok", "claude", "gemini", "codex"];
   assert.deepEqual(normalizeVisibleServices(legacy, ids), ["grok", "opencode", "claude"]);
+});
+
+test("Gemini 区分剩余为零和缺失，兼容 agy 与 omp 的第三方模型窗口", () => {
+  const result = geminiMeters([
+    { id: "gemini-weekly", remaining_fraction: 0 },
+    { id: "gemini-5h", reset_time: 1795058400000 },
+    { id: "3p-weekly", amount: { remaining: 64.5 } },
+    { id: "3p-5h", amount: { used: 80 }, window: { resetsAt: 1795058400000 } },
+  ]);
+  assert.equal(result.weekly.remaining, 0);
+  assert.equal(result.h5, null);
+  assert.equal(result.p3Weekly.used, 35.5);
+  assert.deepEqual(result.p35h, { remaining: 20, used: 80, resetsAt: 1795058400000 });
+});
+
+test("CodeBuddy 资源包和不限额账号没有剩余百分比，已用完与未知分开显示", () => {
+  const legacy = codeBuddyQuotaView({ limitNum: null, remainingPercent: 100, packages: [], used: 0 });
+  assert.equal(legacy.remaining, null);
+  assert.equal(legacy.used, null);
+  assert.equal(codeBuddyQuotaView({ limitNum: -1, used: 42 }).remaining, null);
+  assert.equal(codeBuddyQuotaView({ limitNum: 100, used: 100 }).remaining, 0);
+  assert.equal(codeBuddyQuotaView({ limitNum: 200, used: 50 }).remaining, 75);
+});
+
+test("Codex 旧版 Plus 返回仍按 primary/secondary 识别 5H 与周限", () => {
+  const result = parseCodexQuota({
+    email: "user@example.com",
+    plan_type: "plus",
+    rate_limit: {
+      primary_window: { used_percent: 25, reset_at: 1735693200 },
+      secondary_window: { used_percent: 40, reset_at: 1736298000 },
+    },
+    rate_limit_reset_credits: { available_count: 2 },
+  }, 2000);
+  assert.equal(codexQuotaView(result).h5.remaining, 75);
+  assert.deepEqual(result, {
+    email: "user@example.com",
+    planType: "PLUS",
+    resetCredits: 2,
+    weekly: { used: 40, remaining: 60, resetsAt: 1736298000000, windowSeconds: null },
+    h5: { used: 25, remaining: 75, resetsAt: 1735693200000, windowSeconds: null },
+    fetchedAt: 2000,
+  });
+});
+
+test("Codex Pro 周限从 additional_rate_limits 的 7D 窗口识别，不误用其他周期", () => {
+  const result = parseCodexQuota({
+    plan_type: "pro",
+    rate_limit: {
+      primary_window: {
+        used_percent: 18,
+        limit_window_seconds: 18000,
+        reset_at: 1735693200,
+      },
+      secondary_window: {
+        used_percent: 36,
+        limit_window_seconds: 2592000,
+        reset_at: 1738118400,
+      },
+    },
+    additional_rate_limits: [{
+      limit_name: "codex_other",
+      metered_feature: "codex_other",
+      rate_limit: {
+        primary_window: {
+          used_percent: 35,
+          limit_window_seconds: 604800,
+          reset_at: 1736298000,
+        },
+      },
+    }],
+    rate_limit_reset_credits: { available_count: 0 },
+  }, 3000);
+  assert.equal(result.planType, "PRO");
+  assert.deepEqual([result.h5.used, result.h5.remaining], [18, 82]);
+  assert.deepEqual([result.weekly.used, result.weekly.remaining], [35, 65]);
+  assert.equal(result.weekly.resetsAt, 1736298000000);
+  assert.notEqual(result.weekly.used, 36);
+  assert.deepEqual(codexQuotaView(result), { plan: "Pro", weekly: result.weekly, h5: null });
+});
+
+test("Codex Pro Lite 只展示周限，旧缓存中的 5H 不影响剩余额度", () => {
+  const data = parseCodexQuota({
+    plan_type: "prolite",
+    rate_limit: { primary_window: { used_percent: 19, limit_window_seconds: 604800 } },
+  });
+  const view = codexQuotaView(data);
+  assert.equal(view.plan, "Pro Lite");
+  assert.equal(view.weekly.remaining, 81);
+  assert.equal(view.h5, null);
+  assert.deepEqual(codexQuotaView({ ...data, h5: { used: 100, remaining: 0 } }), view);
+});
+
+test("Codex 窗口周期优先于字段位置，非法百分比不生成额度", () => {
+  const swapped = parseCodexQuota({
+    plan_type: "pro",
+    rate_limit: {
+      primary_window: { used_percent: 30, limit_window_seconds: 604800, reset_at: 1736298000 },
+      secondary_window: { used_percent: 20, limit_window_seconds: 18000, reset_at: 1735693200 },
+    },
+  }, 4000);
+  assert.equal(swapped.h5.used, 20);
+  assert.equal(swapped.weekly.used, 30);
+  const invalid = parseCodexQuota({ plan_type: "pro", rate_limit: { primary_window: { used_percent: -1 } } });
+  assert.ok(invalid.error);
 });
 
 test("OpenCode 本地查询使用官方返回的周期百分比和 UTC 重置时间", async () => {

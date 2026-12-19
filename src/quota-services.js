@@ -131,6 +131,113 @@ export async function fetchGrokBilling(request, { team, secret } = {}) {
   return { balance, postpaidLimit, notice, fetchedAt: Date.now() };
 }
 
+// agy 返回剩余比例，omp 在 amount 中返回百分数。没有有效数值时不创建卡片。
+export function geminiMeters(items) {
+  function meter(id) {
+    const entry = items.find((item) => item?.id?.includes(id));
+    if (!entry) return null;
+    const amount = entry.amount ?? entry;
+    const raw = Number.isFinite(amount.remaining_fraction) ? amount.remaining_fraction * 100
+      : Number.isFinite(amount.remaining) ? amount.remaining
+      : Number.isFinite(amount.used) ? 100 - amount.used : null;
+    if (raw === null || raw < 0 || raw > 100) return null;
+    const remaining = Math.round(raw * 10) / 10;
+    return {
+      remaining, used: Math.round((100 - remaining) * 10) / 10,
+      resetsAt: resetTime(entry.window?.resetsAt ?? entry.reset_time ?? entry.resetsAt),
+    };
+  }
+  return { weekly: meter("gemini-weekly"), h5: meter("gemini-5h"),
+    p3Weekly: meter("3p-weekly"), p35h: meter("3p-5h") };
+}
+
+// 旧版资源包缓存没有积分上限，却带有默认的 100%。只按可核实的总额和用量计算。
+export function codeBuddyQuotaView(data) {
+  const limit = data.limitNum;
+  const unlimited = limit === -1;
+  const used = Number.isFinite(data.used) && data.used >= 0 && !Array.isArray(data.packages) ? data.used : null;
+  const total = Number.isFinite(limit) && limit >= 0 ? limit : null;
+  const left = total !== null && used !== null ? Math.max(0, Math.round((total - used) * 10) / 10) : null;
+  const remaining = total > 0 && left !== null ? Math.round(left / total * 1000) / 10 : null;
+  return { unlimited, used, total, left, remaining };
+}
+
+const CODEX_5H_SECONDS = 5 * 60 * 60;
+const CODEX_WEEK_SECONDS = 7 * 24 * 60 * 60;
+
+function codexResetAt(value) {
+  const parsed = quotaResetTime(typeof value === "string" ? Date.parse(value) : value);
+  return parsed && parsed < 1e12 ? parsed * 1000 : parsed;
+}
+
+function isCodexWindow(seconds, expected) {
+  return Number.isFinite(seconds) && Math.abs(seconds - expected) <= expected * 0.05;
+}
+
+// 详情和状态栏共用同一套展示规则，旧缓存中的短周期不参与 Pro 低额度提醒。
+export function codexQuotaView({ planType, weekly, h5 }) {
+  const key = String(planType ?? "").replace(/[\s_-]/g, "").toUpperCase();
+  const pro = key === "PRO" || key === "PROLITE";
+  return {
+    plan: pro ? (key === "PRO" ? "Pro" : "Pro Lite") : planType,
+    weekly,
+    h5: pro ? null : h5,
+  };
+}
+
+function codexMeter(window) {
+  const used = window?.used_percent;
+  if (!Number.isFinite(used) || used < 0) return null;
+  const seconds = window?.limit_window_seconds;
+  const percent = Math.min(100, used);
+  return {
+    used: percent,
+    remaining: 100 - percent,
+    resetsAt: codexResetAt(window?.reset_at),
+    windowSeconds: Number.isFinite(seconds) ? seconds : null,
+  };
+}
+
+export function parseCodexQuota(value, now = Date.now()) {
+  const rateLimit = value?.rate_limit ?? {};
+  const candidates = [
+    { meter: codexMeter(rateLimit.primary_window), fallback: "h5" },
+    { meter: codexMeter(rateLimit.secondary_window), fallback: "weekly" },
+  ];
+  for (const item of Array.isArray(value?.additional_rate_limits) ? value.additional_rate_limits : []) {
+    for (const key of ["primary_window", "secondary_window"]) {
+      candidates.push({ meter: codexMeter(item?.rate_limit?.[key]) });
+    }
+  }
+
+  let h5 = null;
+  let weekly = null;
+  for (const candidate of candidates) {
+    const meter = candidate.meter;
+    if (!meter) continue;
+    if (isCodexWindow(meter.windowSeconds, CODEX_5H_SECONDS)) {
+      h5 ??= meter;
+    } else if (isCodexWindow(meter.windowSeconds, CODEX_WEEK_SECONDS)) {
+      weekly ??= meter;
+    } else if (meter.windowSeconds == null && candidate.fallback) {
+      if (candidate.fallback === "h5") h5 ??= meter;
+      if (candidate.fallback === "weekly") weekly ??= meter;
+    }
+  }
+  if (!h5 && !weekly) return { error: "Codex 接口没有返回可展示的限额。" };
+
+  const count = value?.rate_limit_reset_credits?.available_count;
+  const resetCount = count == null || count === "" ? NaN : Number(count);
+  return {
+    email: value?.email || "",
+    planType: String(value?.plan_type || "Codex").toUpperCase(),
+    resetCredits: Number.isFinite(resetCount) && resetCount >= 0 ? resetCount : null,
+    weekly,
+    h5,
+    fetchedAt: now,
+  };
+}
+
 const OPEN_CODE_GO_URL = "https://opencode.ai/inference/go/v1/usage";
 const KIMI_USAGE_URL = "https://api.kimi.com/coding/v1/usages";
 const GLM_ORIGINS = { cn: "https://open.bigmodel.cn", global: "https://api.z.ai" };
@@ -242,7 +349,9 @@ export async function fetchKimiQuota(request, { secret } = {}) {
 function hostWindow(window, provider) {
   const used = window?.usedPercent;
   if (!Number.isFinite(used) || used < 0 || used > 100 || typeof window.id !== "string") return null;
-  const [label, shortLabel] = window.kind === "session" ? ["5 小时滚动配额", "5H"]
+  const [label, shortLabel] = window.kind === "session" && window.windowSeconds && window.windowSeconds !== 18000
+    ? ["当前会话配额", "会话"]
+    : window.kind === "session" ? ["5 小时滚动配额", "5H"]
     : window.kind === "weekly" ? ["每周配额", "7D"]
     : window.id === "monthly" ? ["每月配额", "月"]
     : provider === "grok" ? ["当前计费周期", "周期"]
