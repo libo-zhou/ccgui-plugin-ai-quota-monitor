@@ -219,3 +219,33 @@ test('TokenTracker 已记录的快速/长上下文交集正确收费，不重复
   assert.ok(Math.abs(result.all.totalCost-base-longPremium-fastPremium-ultraPremium)<1e-12);
   assert.equal(result.all.totalTokens,1800);assert.equal(result.all.totalInput,1200);assert.equal(result.all.totalOutput,100);
 });
+
+test("宿主模式只补充额外工具的已落盘用量，不执行 TokenTracker 同步脚本", async t => {
+  const options = fixture(t);
+  const marker = path.join(options.homeDir, "sync-started");
+  write(options.homeDir, ".tokentracker/tracker/app/src/commands/sync.js",
+    'exports.cmdSync = () => require("fs").writeFileSync(' + JSON.stringify(marker) + ', "1")');
+  const buckets = Object.fromEntries(["codex","claude","omp","pi","workbuddy"].map(engine =>
+    [engine + "|test|" + today, { totals: { input_tokens: 100, output_tokens: 10, total_tokens: 110 } }]));
+  write(options.homeDir, ".tokentracker/tracker/cursor-store-v2/generations/gen-1/core.json",
+    JSON.stringify({ hourly: { buckets } }));
+  const data = await runScan({ ...options, supplementsOnly: true });
+  assert.equal(fs.existsSync(marker), false);
+  assert.deepEqual(data.entries.map(e => [e.engine,e.total]), [["workbuddy",110]]);
+});
+
+test("跨天缓存不能作为今日数据，未来日期不进入各周期和热力图", async t => {
+  const options = fixture(t);
+  const tomorrow = new Date(now.getFullYear(),now.getMonth(),now.getDate()+1,1).toISOString();
+  jsonl(options.homeDir, ".codex/sessions/future.jsonl", [meta("clock"),context("m"),
+    record("a",usage(100,10)),record("b",usage(500,50),usage(600,60),tomorrow)]);
+  const result = await runScan(options);
+  assert.equal(result.today.totalTokens,110);
+  assert.equal(result.all.totalTokens,110);
+  assert.equal(Object.keys(result.heatmap).length,1);
+  const { isCurrentUsage } = require("./usage-summary.cjs");
+  assert.ok(isCurrentUsage(result));
+  assert.equal(isCurrentUsage({ ...result, fetchedAt: Date.parse(yesterday) }),false);
+  assert.equal(isCurrentUsage({ ...result, asOfDay: "2000-01-01", fetchedAt: Date.now() }),false);
+  assert.equal(isCurrentUsage({}),false);
+});

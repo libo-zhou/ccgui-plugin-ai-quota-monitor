@@ -8,21 +8,9 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const readline = require("readline");
-const { loadPricing, estimateCost, formatCost } = require("./usage-pricing.cjs");
-
-function normalizeModelName(m) {
-  const name = String(m || "unknown").trim();
-  const slash = name.lastIndexOf("/");
-  return slash >= 0 ? name.slice(slash + 1).trim() : name;
-}
-
-function formatTokens(tok) {
-  const n = Number(tok || 0);
-  if (n >= 1e9) return (n / 1e9).toFixed(1) + "B";
-  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
-  return String(Math.round(n));
-}
+const usageSummary = require("./usage-summary.cjs");
+const { normalizeModelName, summarizeUsage } = usageSummary;
+const { loadPricing, estimateCost } = require("./usage-pricing.cjs");
 
 async function syncTokenTracker(home) {
   const syncFile = path.join(home, ".tokentracker", "tracker", "app", "src", "commands", "sync.js");
@@ -47,13 +35,15 @@ async function syncTokenTracker(home) {
   }
 }
 
-async function scanTokenTrackerBuckets(home) {
+const HOST_ENGINES = new Set(["codex", "claude", "pi", "omp"]);
+
+async function scanTokenTrackerBuckets(home, supplementsOnly = false) {
   const ttBase = path.join(home, ".tokentracker", "tracker", "cursor-store-v2", "generations");
   const syncFile = path.join(home, ".tokentracker", "tracker", "app", "src", "commands", "sync.js");
   if (!fs.existsSync(ttBase) && !fs.existsSync(syncFile)) return null;
 
-  // 插件拉取时触发 TokenTracker 增量同步（涵盖 CodeBuddy、Codex、OMP、WorkBuddy、Claude 等全部 Agent）
-  await syncTokenTracker(home);
+  // 宿主已负责增量扫描，其他工具只读 TokenTracker 已落盘的统计。
+  if (!supplementsOnly) await syncTokenTracker(home);
 
   if (!fs.existsSync(ttBase)) return null;
 
@@ -96,6 +86,7 @@ async function scanTokenTrackerBuckets(home) {
     const entries = [];
     for (const [key, bucket] of Object.entries(buckets)) {
       const [engine, model, timestamp] = key.split("|");
+      if (supplementsOnly && HOST_ENGINES.has(engine.toLowerCase())) continue;
       const t = bucket.totals || {};
       const ts = Date.parse(timestamp);
       if (!Number.isFinite(ts)) continue;
@@ -111,6 +102,7 @@ async function scanTokenTrackerBuckets(home) {
     }
     return entries.length ? { entries, source: "tokentracker-plus-live", warnings: [] } : null;
   } catch (err) {
+    if (supplementsOnly) throw new Error("无法读取 TokenTracker 用量");
     return null;
   }
 }
@@ -358,91 +350,32 @@ async function scanFallback(home, env) {
   return { entries: allEntries, source: native.entries.length ? "local-native-and-appdb-scan" : "local-appdb-scan", warnings: [...warnings] };
 }
 
-function aggregateUsage(scan, pricing) {
+function priceUsage(scan, pricing) {
   const allEntries = scan.entries.map(e => {
     const parts = e.pricingParts === undefined ? [e] : e.pricingParts;
     const costs = parts?.map(part => estimateCost(pricing, { ...part, model: e.pricingModel || e.model }));
     const cost = !costs?.length || costs.some(value => value === null) ? null : costs.reduce((a,b) => a+b, 0);
     return { ...e, cost };
   });
-  const unpricedModels = [...new Set(allEntries.filter(e => e.cost === null).map(e => e.model))];
-  function empty(name) { return { name, tokens: 0, cost: 0, pricedTokens: 0, unpricedTokens: 0 }; }
-  function add(target, entry) {
-    target.tokens += entry.total;
-    target.cost += entry.cost ?? 0;
-    target[entry.cost === null ? "unpricedTokens" : "pricedTokens"] += entry.total;
-  }
-  function display(item, total) {
-    return { ...item, tokensFormatted: formatTokens(item.tokens),
-      costFormatted: formatCost(item.cost, item.unpricedTokens, item.pricedTokens),
-      percent: total > 0 ? Number((item.tokens / total * 100).toFixed(1)) : 0 };
-  }
-  const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const weekStart = todayStart - ((now.getDay() + 6) % 7) * 86400000;
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-
-  function aggregate(entries, startTs = 0) {
-    const total = empty("全部"), providersMap = new Map(), modelsMap = new Map();
-    let totalInput = 0, totalOutput = 0, totalCache = 0, totalCacheWrite = 0;
-    for (const e of entries) {
-      if (e.ts < startTs) continue;
-      add(total, e);
-      totalInput += e.input; totalOutput += e.output; totalCache += e.cache;
-      totalCacheWrite += e.cacheWrite || 0;
-      const engine = String(e.engine || "other").toUpperCase();
-      if (!providersMap.has(engine)) providersMap.set(engine, { ...empty(engine), models: new Map() });
-      const provider = providersMap.get(engine);
-      add(provider, e);
-      if (!provider.models.has(e.model)) provider.models.set(e.model, empty(e.model));
-      add(provider.models.get(e.model), e);
-      if (!modelsMap.has(e.model)) modelsMap.set(e.model, { ...empty(e.model), providers: new Set() });
-      const model = modelsMap.get(e.model);
-      add(model, e); model.providers.add(engine);
-    }
-    const allModels = [...modelsMap.values()].map(m => ({ ...display(m, total.tokens), providers: [...m.providers] }))
-      .sort((a,b) => b.tokens - a.tokens);
-    const providers = [...providersMap.values()].map(p => ({ ...display(p, total.tokens), modelCount: p.models.size,
-      models: [...p.models.values()].map(m => display(m, p.tokens)).sort((a,b) => b.tokens - a.tokens) }))
-      .sort((a,b) => b.tokens - a.tokens);
-    providers.unshift({ ...display(total, total.tokens), isAll: true, modelCount: allModels.length, models: allModels });
-    return { totalTokens: total.tokens, totalTokensFormatted: formatTokens(total.tokens),
-      totalCost: total.cost, totalCostFormatted: formatCost(total.cost, total.unpricedTokens, total.pricedTokens),
-      unpricedTokens: total.unpricedTokens, pricedTokens: total.pricedTokens,
-      totalInput, totalOutput, totalCache, totalCacheWrite, totalModels: allModels.length,
-      cacheHitRate: totalInput + totalCache > 0 ? Number((totalCache / (totalInput + totalCache) * 100).toFixed(1)) : 0,
-      providers, allModels };
-  }
-
-  const heatmap = {};
-  for (const e of allEntries) {
-    const d = new Date(e.ts);
-    const pad = (n) => String(n).padStart(2, "0");
-    const dayStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-    if (!heatmap[dayStr]) heatmap[dayStr] = empty(dayStr);
-    add(heatmap[dayStr], e);
-    heatmap[dayStr].costFormatted = formatCost(heatmap[dayStr].cost, heatmap[dayStr].unpricedTokens, heatmap[dayStr].pricedTokens);
-  }
-
-  return {
-    today: aggregate(allEntries, todayStart),
-    week: aggregate(allEntries, weekStart),
-    month: aggregate(allEntries, monthStart),
-    all: aggregate(allEntries, 0),
-    heatmap,
-    source: scan.source,
-    pricing: { ...pricing.info, unpricedModels, aggregated: allEntries.some(e => e.aggregated) },
-    warnings: scan.warnings,
-    fetchedAt: Date.now()
-  };
+  return { ...scan, entries: allEntries, pricing: pricing.info };
 }
 
-async function runScan({ homeDir = os.homedir(), env = process.env, forcePricing = false, fetchPrices, nowMs } = {}) {
+async function runScan({ homeDir = os.homedir(), env = process.env, forcePricing = false, fetchPrices, nowMs, supplementsOnly = false } = {}) {
+  if (supplementsOnly) {
+    const scan = await scanTokenTrackerBuckets(homeDir, true);
+    if (!scan) return { entries: [] };
+    const pricing = await loadPricing({ homeDir, forcePricing, fetchPrices, nowMs });
+    const priced = priceUsage(scan, pricing);
+    // 跨进程只传汇总字段，不传价格拆分、项目路径或会话标识。
+    const entries = priced.entries.map(({ ts, engine, model, input, output, cache, cacheWrite, total, cost }) =>
+      ({ ts, engine, model, input, output, cache, cacheWrite, total, cost }));
+    return { entries, pricing: priced.pricing };
+  }
   const [pricing, scan] = await Promise.all([
     loadPricing({ homeDir, forcePricing, fetchPrices, nowMs }),
     (async () => await scanTokenTrackerBuckets(homeDir) || await scanFallback(homeDir, env))(),
   ]);
-  return aggregateUsage(scan, pricing);
+  return summarizeUsage(priceUsage(scan, pricing));
 }
 
 if (require.main === module) {

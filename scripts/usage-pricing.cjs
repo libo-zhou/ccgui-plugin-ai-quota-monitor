@@ -167,9 +167,6 @@ function estimateCost(pricing, entry) {
   return model.provider === "anthropic" && entry.inferenceGeo === "us" ? cost * 1.1 : cost;
 }
 
-function formatCost(cost, unpricedTokens = 0, pricedTokens = 0) {
-  if (unpricedTokens > 0 && !pricedTokens) return "未定价";
-  return (unpricedTokens > 0 ? "≥" : "") + "$" + cost.toFixed(2);
-}
+const { formatCost } = require("./usage-summary.cjs");
 
 module.exports = { loadPricing, estimateCost, formatCost, parseCatalog, resolvePrice };

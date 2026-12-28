@@ -18,6 +18,8 @@ export default function activate(ctx) {
   let disposed = false;
   let cacheWrite = Promise.resolve();
   let isFetchingUsage = false;
+  let usageFailed = false;
+  const USAGE_FRESH_MS = 60_000;
   let autoTimer = null;
   let activeEngine = null;
   const subscribers = new Set();
@@ -29,6 +31,7 @@ export default function activate(ctx) {
       pendingIds: [...pending.keys()],
       connectedIds: [...connections.keys()],
       usageLoading: isFetchingUsage,
+      usageFailed,
       activeEngine,
       visibleServices,
       preferredService,
@@ -625,10 +628,13 @@ export default function activate(ctx) {
   // ── 本地多源 Token 与消耗统计扫描器 ──────────────────────────────────────────
   async function fetchLocalUsageStats(forcePricing = false) {
     try {
-      return await readLocalUsage((command, args) => ctx.bridge.invoke(command, args), {
-        forcePricing,
-        isActive: () => !disposed,
+      const read = (supplementsOnly) => readLocalUsage((command, args) => ctx.bridge.invoke(command, args), {
+        forcePricing, supplementsOnly, isActive: () => !disposed,
       });
+      if (!ctx.usage?.query) return await read(false);
+      const now = new Date();
+      const scan = await readHostUsage(ctx.usage, () => read(true), now, () => !disposed);
+      return summarizeUsage(scan, now);
     } catch (error) {
       if (!disposed) console.warn("[ai-quota-monitor] 本地用量刷新失败", error instanceof Error ? error.message : "无法调用扫描器");
       return null;
@@ -718,6 +724,8 @@ export default function activate(ctx) {
     return Object.fromEntries(
       ["gemini", "codex", "codebuddy", "fetchedAt", "usageStats"]
         .filter((key) => cache && Object.hasOwn(cache, key))
+        .filter((key) => key !== "usageStats" || (isCurrentUsage(cache.usageStats)
+          && (!ctx.usage?.query || cache.usageStats.source === "ccgui")))
         .map((key) => [key, cache[key]]),
     );
   }
@@ -780,13 +788,19 @@ export default function activate(ctx) {
   async function fetchUsageOnly(forcePricing = false) {
     if (disposed || ctx.host?.isWeb || isFetchingUsage) return false;
     isFetchingUsage = true;
+    usageFailed = false;
     notifySubscribers();
     try {
       const result = await fetchLocalUsageStats(forcePricing);
-      if (!result || result.error || disposed) return false;
+      if (disposed) return false;
+      // 旧日期的慢请求不可覆盖新一天。下次打开或手动刷新可重试。
+      if (result?.error || !isCurrentUsage(result)) {
+        usageFailed = true;
+        return false;
+      }
       cachedData = { ...cachedData, usageStats: result };
       void persistCache();
-      return true;
+      return !result.warnings?.length;
     } finally {
       isFetchingUsage = false;
       if (!disposed) notifySubscribers();
@@ -1102,16 +1116,15 @@ export default function activate(ctx) {
   // ── 本地全场景 Token 与成本使用统计视图 (与 Image 1 深度对齐) ──────────────────
   function renderUsageStatsView(
     usageStats,
-    loading,
+    usageFailed,
     usageLoading,
-    config,
     usageRange,
     setUsageRange,
     onRefreshUsage,
     selectedProvider,
     setSelectedProvider
   ) {
-    if (!usageStats) {
+    if (!isCurrentUsage(usageStats)) {
       return h(
         "div",
         {
@@ -1126,9 +1139,10 @@ export default function activate(ctx) {
             gap: "10px",
           },
         },
-        loading
-          ? [h(RefreshIcon, { spinning: true, size: 18 }), "正在扫描 Token 消耗..."]
-          : "暂未发现本地会话用量数据，点击右上角刷新"
+        usageLoading
+          ? h("span", { role: "status" }, "正在更新本地用量…")
+          : h("span", { role: "status" }, usageFailed ? "用量刷新失败，请点击右上角重试。"
+            : usageStats ? "已跨天，请刷新查看今天的用量。" : "点击右上角刷新查看本地用量。")
       );
     }
 
@@ -1208,6 +1222,8 @@ export default function activate(ctx) {
         h("span", { className: "gqc-stat-hero-label" }, usageRange === "today" ? "TOKEN 总数 (今日)" : "TOKEN 消耗总数"),
         h("span", { className: "gqc-stat-hero-number" }, currentRangeData.totalTokensFormatted || "0"),
         h("span", { className: "gqc-stat-hero-cost" }, (currentRangeData.totalCostFormatted || "$0.00") + " · API 估算"),
+        h("span", { role: "status", className: "gqc-quota-muted", style: { fontSize: "11px", marginTop: "4px" } },
+          (usageFailed ? "刷新失败，上次更新 " : "更新于 ") + formatExactDate(usageStats.fetchedAt)),
         currentRangeData.totalTokens === 0
           ? h("span", { style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)", marginTop: "4px" } },
               usageRange === "today" ? "今日暂无消耗 · 点击「周」或「月」查看用量" : "所选时段暂无本地用量记录")
@@ -1586,12 +1602,31 @@ export default function activate(ctx) {
   }
 
   function QuotaPopover({ state, initialService, onClose }) {
-    const { data, loading, usageLoading, pendingIds, connectedIds, visibleServices, preferredService, config, initialized } = state;
+    const { data, usageLoading, pendingIds, connectedIds, visibleServices, preferredService, config, initialized } = state;
     const [viewMode, setViewMode] = useState("quota");
     const [managing, setManaging] = useState(false);
     const [usageRange, setUsageRange] = useState("today");
     const [selectedUsageProvider, setSelectedUsageProvider] = useState("全部");
     const tabGroupId = useId();
+    const [day, setDay] = useState(() => usageDay(new Date()));
+    useEffect(() => {
+      if (viewMode !== "usage") return;
+      const now = new Date();
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      const timer = setTimeout(() => setDay(usageDay(new Date())), midnight - now);
+      return () => clearTimeout(timer);
+    }, [viewMode, day]);
+
+    function switchView(mode) {
+      setViewMode(mode);
+      if (mode !== "usage" || viewMode === mode) return;
+      setDay(usageDay(new Date()));
+      const stats = data?.usageStats;
+      if (!isCurrentUsage(stats) || state.usageFailed || Date.now() - stats.fetchedAt >= USAGE_FRESH_MS) {
+        void fetchUsageOnly();
+      }
+    }
+
     const panelRef = useRef(null);
 
     // 各页签共用一个网格单元。查询或展开表单后，保留本次打开期间的最大高度。
@@ -1674,7 +1709,7 @@ export default function activate(ctx) {
             !managing && h("div", { className: "gqc-header-switcher", role: "group", "aria-label": "看板类型" },
               [["quota", "配额"], ["usage", "用量"]].map(([mode, label]) => h("button", { key: mode, type: "button",
                 className: "gqc-header-switch-btn" + (viewMode === mode ? " is-active" : ""),
-                "aria-pressed": viewMode === mode, onClick: () => setViewMode(mode),
+                "aria-pressed": viewMode === mode, onClick: () => switchView(mode),
               }, label)),
             ),
             !managing && (viewMode === "usage"
@@ -1687,7 +1722,7 @@ export default function activate(ctx) {
         ),
         managing ? h(ManageServices, { visibleIds: visibleServices, onClose: finishManage })
           : viewMode === "usage"
-            ? renderUsageStatsView(data?.usageStats, loading, usageLoading, config, usageRange, setUsageRange,
+            ? renderUsageStatsView(data?.usageStats, state.usageFailed, usageLoading, usageRange, setUsageRange,
                 () => void fetchUsageOnly(true), selectedUsageProvider, setSelectedUsageProvider)
             : h("div", { className: "gqc-quota-stack" },
                 service && h("div", { className: "gqc-service-tabs", role: "tablist", "aria-label": "配额服务",

@@ -1,3 +1,161 @@
+function normalizeModelName(m) {
+  const name = String(m || "unknown").trim();
+  const slash = name.lastIndexOf("/");
+  return slash >= 0 ? name.slice(slash + 1).trim() : name;
+}
+
+function formatTokens(tok) {
+  const n = Number(tok || 0);
+  if (n >= 1e9) return (n / 1e9).toFixed(1) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(Math.round(n));
+}
+
+function formatCost(cost, unpricedTokens = 0, pricedTokens = 0) {
+  if (unpricedTokens > 0 && !pricedTokens) return "未定价";
+  return (unpricedTokens > 0 ? "≥" : "") + "$" + cost.toFixed(2);
+}
+
+function usageDay(date) {
+  const pad = n => String(n).padStart(2, "0");
+  return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join("-");
+}
+
+// 配额和用量分别刷新，只能用用量自己的时间判断归属日。
+function isCurrentUsage(stats, now = new Date()) {
+  return Number.isFinite(stats?.fetchedAt) && stats.fetchedAt <= now.getTime()
+    && usageDay(new Date(stats.fetchedAt)) === usageDay(now)
+    && (!stats.asOfDay || stats.asOfDay === usageDay(now));
+}
+
+function summarizeUsage(scan, now = new Date()) {
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+  const allEntries = scan.entries.filter(e => Number.isFinite(e.ts) && e.ts >= 0 && e.ts < tomorrow);
+  const unpricedModels = [...new Set(allEntries.filter(e => e.cost === null).map(e => e.model))];
+  function empty(name) { return { name, tokens: 0, cost: 0, pricedTokens: 0, unpricedTokens: 0 }; }
+  function add(target, entry) {
+    target.tokens += entry.total;
+    target.cost += entry.cost ?? 0;
+    target[entry.cost === null ? "unpricedTokens" : "pricedTokens"] += entry.total;
+  }
+  function display(item, total) {
+    return { ...item, tokensFormatted: formatTokens(item.tokens),
+      costFormatted: formatCost(item.cost, item.unpricedTokens, item.pricedTokens),
+      percent: total > 0 ? Number((item.tokens / total * 100).toFixed(1)) : 0 };
+  }
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (now.getDay() + 6) % 7).getTime();
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+
+  function aggregate(entries, startTs = 0) {
+    const total = empty("全部"), providersMap = new Map(), modelsMap = new Map();
+    let totalInput = 0, totalOutput = 0, totalCache = 0, totalCacheWrite = 0;
+    for (const e of entries) {
+      if (e.ts < startTs) continue;
+      add(total, e);
+      totalInput += e.input; totalOutput += e.output; totalCache += e.cache;
+      totalCacheWrite += e.cacheWrite || 0;
+      const engine = String(e.engine || "other").toUpperCase();
+      if (!providersMap.has(engine)) providersMap.set(engine, { ...empty(engine), models: new Map() });
+      const provider = providersMap.get(engine);
+      add(provider, e);
+      if (!provider.models.has(e.model)) provider.models.set(e.model, empty(e.model));
+      add(provider.models.get(e.model), e);
+      if (!modelsMap.has(e.model)) modelsMap.set(e.model, { ...empty(e.model), providers: new Set() });
+      const model = modelsMap.get(e.model);
+      add(model, e); model.providers.add(engine);
+    }
+    const allModels = [...modelsMap.values()].map(m => ({ ...display(m, total.tokens), providers: [...m.providers] }))
+      .sort((a,b) => b.tokens - a.tokens);
+    const providers = [...providersMap.values()].map(p => ({ ...display(p, total.tokens), modelCount: p.models.size,
+      models: [...p.models.values()].map(m => display(m, p.tokens)).sort((a,b) => b.tokens - a.tokens) }))
+      .sort((a,b) => b.tokens - a.tokens);
+    providers.unshift({ ...display(total, total.tokens), isAll: true, modelCount: allModels.length, models: allModels });
+    return { totalTokens: total.tokens, totalTokensFormatted: formatTokens(total.tokens),
+      totalCost: total.cost, totalCostFormatted: formatCost(total.cost, total.unpricedTokens, total.pricedTokens),
+      unpricedTokens: total.unpricedTokens, pricedTokens: total.pricedTokens,
+      totalInput, totalOutput, totalCache, totalCacheWrite, totalModels: allModels.length,
+      cacheHitRate: totalInput + totalCache > 0 ? Number((totalCache / (totalInput + totalCache) * 100).toFixed(1)) : 0,
+      providers, allModels };
+  }
+
+  const heatmap = {};
+  for (const e of allEntries) {
+    const dayStr = usageDay(new Date(e.ts));
+    if (!heatmap[dayStr]) heatmap[dayStr] = empty(dayStr);
+    add(heatmap[dayStr], e);
+    heatmap[dayStr].costFormatted = formatCost(heatmap[dayStr].cost, heatmap[dayStr].unpricedTokens, heatmap[dayStr].pricedTokens);
+  }
+
+  return {
+    today: aggregate(allEntries, todayStart),
+    week: aggregate(allEntries, weekStart),
+    month: aggregate(allEntries, monthStart),
+    all: aggregate(allEntries, 0),
+    heatmap,
+    source: scan.source,
+    pricing: { ...scan.pricing, unpricedModels, aggregated: allEntries.some(e => e.aggregated) },
+    warnings: scan.warnings,
+    asOfDay: usageDay(now),
+    fetchedAt: now.getTime()
+  };
+}
+
+function validCount(n) {
+  return Number.isSafeInteger(n) && n >= 0;
+}
+
+function hostEntry(row) {
+  const ts = Date.parse(row.bucket + "T00:00:00");
+  if (!Number.isFinite(ts) || usageDay(new Date(ts)) !== row.bucket ||
+      ![row.input, row.output, row.cacheRead, row.cacheWrite].every(validCount) ||
+      typeof row.engine !== "string" || typeof row.model !== "string") {
+    throw new Error("宿主用量格式无效");
+  }
+  // 宿主已将缓存读写从 input 拆出，推理包含在 output 中。插件的输入栏含缓存写入。
+  const input = row.input + row.cacheWrite;
+  return { ts, aggregated: true, engine: row.engine, model: normalizeModelName(row.model), input,
+    output: row.output, cache: row.cacheRead, cacheWrite: row.cacheWrite,
+    total: input + row.output + row.cacheRead, cost: Number.isFinite(row.cost) && row.cost >= 0 ? row.cost : null };
+}
+
+async function readHostUsage(api, readSupplements, now = new Date(), isActive = () => true) {
+  function checkActive() {
+    if (!isActive()) throw new Error("用量刷新已取消");
+  }
+  const today = usageDay(now);
+  await api.refresh();
+  function query(from) {
+    checkActive();
+    return api.query({ from, to: today, bucket: "day" });
+  }
+  const head = await query(today);
+  const history = head.firstDay && head.firstDay < today ? await query(head.firstDay) : head;
+  checkActive();
+  const entries = history.rows.map(hostEntry);
+  const engines = new Set(entries.map(e => e.engine.toLowerCase()));
+  const warnings = [];
+  const pricing = { source: "ccgui" };
+  try {
+    const extra = await readSupplements();
+    const supplemental = extra.entries.filter(e => !engines.has(e.engine.toLowerCase()));
+    if (supplemental.some(e => !Number.isFinite(e.ts) || typeof e.model !== "string" ||
+        ![e.input, e.output, e.cache, e.total, e.cacheWrite ?? 0].every(validCount) ||
+        !(e.cost === null || (Number.isFinite(e.cost) && e.cost >= 0)))) {
+      throw new Error("补充用量字段无效");
+    }
+    for (const entry of supplemental) entries.push(entry);
+    if (extra.pricing) pricing.supplements = extra.pricing;
+  } catch {
+    warnings.push("TokenTracker 读取失败，仅显示 CC GUI 统计的用量。");
+  }
+  checkActive();
+  return { entries, source: "ccgui", warnings, pricing };
+}
+
+
+
 /** 可见服务偏好与只读配额接口。发布时与 UI 合成单文件。 */
 
 const DEFAULT_QUOTA_SERVICES = ["gemini", "codex", "codebuddy"];
@@ -421,7 +579,11 @@ const USAGE_RUNNER = `
     const { runScan, usageTransfer } = require(scannerPath);
     if (!usageTransfer) return { error: "用量扫描器版本不匹配，请重新安装插件" };
     switch (action) {
-      case "scan": return usageTransfer.start(homeDir, await runScan({ forcePricing: arg === "true" }), extra === "gzip");
+      case "scan":
+      case "supplements":
+        return usageTransfer.start(homeDir, await runScan({
+          forcePricing: arg === "true", supplementsOnly: action === "supplements"
+        }), extra === "gzip");
       case "read": return usageTransfer.read(homeDir, arg, Number(extra));
       case "remove": await usageTransfer.remove(homeDir, arg); return { ok: true };
       default: throw new Error("Unsupported usage action");
@@ -465,9 +627,9 @@ function ensureUsageActive(isActive) {
   if (!isActive()) throw new Error("用量刷新已取消");
 }
 
-export async function readLocalUsage(invoke, { forcePricing = false, isActive = () => true } = {}) {
+export async function readLocalUsage(invoke, { forcePricing = false, supplementsOnly = false, isActive = () => true } = {}) {
   const encoding = typeof DecompressionStream === "function" ? "gzip" : "utf8";
-  const first = await usageRequest(invoke, "scan", String(forcePricing), encoding);
+  const first = await usageRequest(invoke, supplementsOnly ? "supplements" : "scan", String(forcePricing), encoding);
   const id = typeof first.id === "string" && USAGE_TRANSFER_ID.test(first.id) ? first.id : null;
   try {
     ensureUsageActive(isActive);
@@ -487,6 +649,10 @@ export async function readLocalUsage(invoke, { forcePricing = false, isActive = 
     const stream = new Blob(chunks).stream();
     const payload = encoding === "gzip" ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
     const stats = await new Response(payload).json();
+    if (supplementsOnly) {
+      if (!Array.isArray(stats?.entries)) throw new Error("补充用量格式无效");
+      return stats;
+    }
     if (!["today", "week", "month", "all"].every(key => Number.isFinite(stats?.[key]?.totalTokens)) ||
         !stats.heatmap || typeof stats.heatmap !== "object" || Array.isArray(stats.heatmap)) {
       throw new Error("用量统计结果格式无效");
@@ -524,6 +690,8 @@ export default function activate(ctx) {
   let disposed = false;
   let cacheWrite = Promise.resolve();
   let isFetchingUsage = false;
+  let usageFailed = false;
+  const USAGE_FRESH_MS = 60_000;
   let autoTimer = null;
   let activeEngine = null;
   const subscribers = new Set();
@@ -535,6 +703,7 @@ export default function activate(ctx) {
       pendingIds: [...pending.keys()],
       connectedIds: [...connections.keys()],
       usageLoading: isFetchingUsage,
+      usageFailed,
       activeEngine,
       visibleServices,
       preferredService,
@@ -1131,10 +1300,13 @@ export default function activate(ctx) {
   // ── 本地多源 Token 与消耗统计扫描器 ──────────────────────────────────────────
   async function fetchLocalUsageStats(forcePricing = false) {
     try {
-      return await readLocalUsage((command, args) => ctx.bridge.invoke(command, args), {
-        forcePricing,
-        isActive: () => !disposed,
+      const read = (supplementsOnly) => readLocalUsage((command, args) => ctx.bridge.invoke(command, args), {
+        forcePricing, supplementsOnly, isActive: () => !disposed,
       });
+      if (!ctx.usage?.query) return await read(false);
+      const now = new Date();
+      const scan = await readHostUsage(ctx.usage, () => read(true), now, () => !disposed);
+      return summarizeUsage(scan, now);
     } catch (error) {
       if (!disposed) console.warn("[ai-quota-monitor] 本地用量刷新失败", error instanceof Error ? error.message : "无法调用扫描器");
       return null;
@@ -1224,6 +1396,8 @@ export default function activate(ctx) {
     return Object.fromEntries(
       ["gemini", "codex", "codebuddy", "fetchedAt", "usageStats"]
         .filter((key) => cache && Object.hasOwn(cache, key))
+        .filter((key) => key !== "usageStats" || (isCurrentUsage(cache.usageStats)
+          && (!ctx.usage?.query || cache.usageStats.source === "ccgui")))
         .map((key) => [key, cache[key]]),
     );
   }
@@ -1286,13 +1460,19 @@ export default function activate(ctx) {
   async function fetchUsageOnly(forcePricing = false) {
     if (disposed || ctx.host?.isWeb || isFetchingUsage) return false;
     isFetchingUsage = true;
+    usageFailed = false;
     notifySubscribers();
     try {
       const result = await fetchLocalUsageStats(forcePricing);
-      if (!result || result.error || disposed) return false;
+      if (disposed) return false;
+      // 旧日期的慢请求不可覆盖新一天。下次打开或手动刷新可重试。
+      if (result?.error || !isCurrentUsage(result)) {
+        usageFailed = true;
+        return false;
+      }
       cachedData = { ...cachedData, usageStats: result };
       void persistCache();
-      return true;
+      return !result.warnings?.length;
     } finally {
       isFetchingUsage = false;
       if (!disposed) notifySubscribers();
@@ -1608,16 +1788,15 @@ export default function activate(ctx) {
   // ── 本地全场景 Token 与成本使用统计视图 (与 Image 1 深度对齐) ──────────────────
   function renderUsageStatsView(
     usageStats,
-    loading,
+    usageFailed,
     usageLoading,
-    config,
     usageRange,
     setUsageRange,
     onRefreshUsage,
     selectedProvider,
     setSelectedProvider
   ) {
-    if (!usageStats) {
+    if (!isCurrentUsage(usageStats)) {
       return h(
         "div",
         {
@@ -1632,9 +1811,10 @@ export default function activate(ctx) {
             gap: "10px",
           },
         },
-        loading
-          ? [h(RefreshIcon, { spinning: true, size: 18 }), "正在扫描 Token 消耗..."]
-          : "暂未发现本地会话用量数据，点击右上角刷新"
+        usageLoading
+          ? h("span", { role: "status" }, "正在更新本地用量…")
+          : h("span", { role: "status" }, usageFailed ? "用量刷新失败，请点击右上角重试。"
+            : usageStats ? "已跨天，请刷新查看今天的用量。" : "点击右上角刷新查看本地用量。")
       );
     }
 
@@ -1714,6 +1894,8 @@ export default function activate(ctx) {
         h("span", { className: "gqc-stat-hero-label" }, usageRange === "today" ? "TOKEN 总数 (今日)" : "TOKEN 消耗总数"),
         h("span", { className: "gqc-stat-hero-number" }, currentRangeData.totalTokensFormatted || "0"),
         h("span", { className: "gqc-stat-hero-cost" }, (currentRangeData.totalCostFormatted || "$0.00") + " · API 估算"),
+        h("span", { role: "status", className: "gqc-quota-muted", style: { fontSize: "11px", marginTop: "4px" } },
+          (usageFailed ? "刷新失败，上次更新 " : "更新于 ") + formatExactDate(usageStats.fetchedAt)),
         currentRangeData.totalTokens === 0
           ? h("span", { style: { fontSize: "10.5px", color: "var(--color-text-secondary, #52525b)", marginTop: "4px" } },
               usageRange === "today" ? "今日暂无消耗 · 点击「周」或「月」查看用量" : "所选时段暂无本地用量记录")
@@ -2092,12 +2274,31 @@ export default function activate(ctx) {
   }
 
   function QuotaPopover({ state, initialService, onClose }) {
-    const { data, loading, usageLoading, pendingIds, connectedIds, visibleServices, preferredService, config, initialized } = state;
+    const { data, usageLoading, pendingIds, connectedIds, visibleServices, preferredService, config, initialized } = state;
     const [viewMode, setViewMode] = useState("quota");
     const [managing, setManaging] = useState(false);
     const [usageRange, setUsageRange] = useState("today");
     const [selectedUsageProvider, setSelectedUsageProvider] = useState("全部");
     const tabGroupId = useId();
+    const [day, setDay] = useState(() => usageDay(new Date()));
+    useEffect(() => {
+      if (viewMode !== "usage") return;
+      const now = new Date();
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      const timer = setTimeout(() => setDay(usageDay(new Date())), midnight - now);
+      return () => clearTimeout(timer);
+    }, [viewMode, day]);
+
+    function switchView(mode) {
+      setViewMode(mode);
+      if (mode !== "usage" || viewMode === mode) return;
+      setDay(usageDay(new Date()));
+      const stats = data?.usageStats;
+      if (!isCurrentUsage(stats) || state.usageFailed || Date.now() - stats.fetchedAt >= USAGE_FRESH_MS) {
+        void fetchUsageOnly();
+      }
+    }
+
     const panelRef = useRef(null);
 
     // 各页签共用一个网格单元。查询或展开表单后，保留本次打开期间的最大高度。
@@ -2180,7 +2381,7 @@ export default function activate(ctx) {
             !managing && h("div", { className: "gqc-header-switcher", role: "group", "aria-label": "看板类型" },
               [["quota", "配额"], ["usage", "用量"]].map(([mode, label]) => h("button", { key: mode, type: "button",
                 className: "gqc-header-switch-btn" + (viewMode === mode ? " is-active" : ""),
-                "aria-pressed": viewMode === mode, onClick: () => setViewMode(mode),
+                "aria-pressed": viewMode === mode, onClick: () => switchView(mode),
               }, label)),
             ),
             !managing && (viewMode === "usage"
@@ -2193,7 +2394,7 @@ export default function activate(ctx) {
         ),
         managing ? h(ManageServices, { visibleIds: visibleServices, onClose: finishManage })
           : viewMode === "usage"
-            ? renderUsageStatsView(data?.usageStats, loading, usageLoading, config, usageRange, setUsageRange,
+            ? renderUsageStatsView(data?.usageStats, state.usageFailed, usageLoading, usageRange, setUsageRange,
                 () => void fetchUsageOnly(true), selectedUsageProvider, setSelectedUsageProvider)
             : h("div", { className: "gqc-quota-stack" },
                 service && h("div", { className: "gqc-service-tabs", role: "tablist", "aria-label": "配额服务",

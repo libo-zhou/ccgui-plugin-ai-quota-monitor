@@ -22,6 +22,7 @@
     "network:api.z.ai:443",
     "network:api.kimi.com:443",
     "network:models.dev:443",
+    "usage.read",
     "limits.read"
   ],
   "configSchema": {

@@ -22,7 +22,11 @@ const USAGE_RUNNER = `
     const { runScan, usageTransfer } = require(scannerPath);
     if (!usageTransfer) return { error: "用量扫描器版本不匹配，请重新安装插件" };
     switch (action) {
-      case "scan": return usageTransfer.start(homeDir, await runScan({ forcePricing: arg === "true" }), extra === "gzip");
+      case "scan":
+      case "supplements":
+        return usageTransfer.start(homeDir, await runScan({
+          forcePricing: arg === "true", supplementsOnly: action === "supplements"
+        }), extra === "gzip");
       case "read": return usageTransfer.read(homeDir, arg, Number(extra));
       case "remove": await usageTransfer.remove(homeDir, arg); return { ok: true };
       default: throw new Error("Unsupported usage action");
@@ -66,9 +70,9 @@ function ensureUsageActive(isActive) {
   if (!isActive()) throw new Error("用量刷新已取消");
 }
 
-export async function readLocalUsage(invoke, { forcePricing = false, isActive = () => true } = {}) {
+export async function readLocalUsage(invoke, { forcePricing = false, supplementsOnly = false, isActive = () => true } = {}) {
   const encoding = typeof DecompressionStream === "function" ? "gzip" : "utf8";
-  const first = await usageRequest(invoke, "scan", String(forcePricing), encoding);
+  const first = await usageRequest(invoke, supplementsOnly ? "supplements" : "scan", String(forcePricing), encoding);
   const id = typeof first.id === "string" && USAGE_TRANSFER_ID.test(first.id) ? first.id : null;
   try {
     ensureUsageActive(isActive);
@@ -88,6 +92,10 @@ export async function readLocalUsage(invoke, { forcePricing = false, isActive = 
     const stream = new Blob(chunks).stream();
     const payload = encoding === "gzip" ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
     const stats = await new Response(payload).json();
+    if (supplementsOnly) {
+      if (!Array.isArray(stats?.entries)) throw new Error("补充用量格式无效");
+      return stats;
+    }
     if (!["today", "week", "month", "all"].every(key => Number.isFinite(stats?.[key]?.totalTokens)) ||
         !stats.heatmap || typeof stats.heatmap !== "object" || Array.isArray(stats.heatmap)) {
       throw new Error("用量统计结果格式无效");

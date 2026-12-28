@@ -27,7 +27,8 @@
 ## 使用要求
 
 - CC GUI 1.2.1 及以上（插件 SDK 0.3.25 及以上）。Grok 订阅和复用官方套餐渠道需要包含相应配额接口的宿主。
-- **本地用量统计**：需要 Node.js 20 及以上。已安装 TokenTracker 时优先读取其统计；未安装或没有统计数据时，直接读取 Codex 的 `~/.codex/sessions`、`archived_sessions` 和 Claude 的 `~/.claude/projects`，支持 `CODEX_HOME` / `CLAUDE_CONFIG_DIR` 自定义目录。兼容 Codex 新旧用量日志，自动去重，并避免重复计算缓存 Token。旧版 CC GUI 的 SQLite 用量表也会在 Node.js 提供 `node:sqlite` 时读取，新版 CC GUI 不含这些表也能统计原生日志。其他引擎仍依赖 TokenTracker 或旧版用量表；费用是估算值，不是账单金额。统计只覆盖本机已有记录，不会同步另一台电脑的历史。
+- **本地用量统计**。Codex、Claude、Pi 和 OMP 使用 CC GUI 的本机用量索引，与「用量与限额」共用数据源和价格。总量由非缓存输入、输出、缓存读取和缓存写入相加得到，推理已在输出中。日按本地零点划分，周从周一开始，月从每月 1 日开始。
+- **其他工具**。通过 Node.js 20 及以上读取 TokenTracker 已保存的小时统计，补充 WorkBuddy、CodeBuddy 等工具。插件不等待 TokenTracker 执行同步，这部分数据取决于它最近一次同步的时间。当天使用这些工具时，全部工具合计可能高于「用量与限额」。缺少宿主用量接口的旧环境沿用本地扫描器。
 - **Antigravity / Gemini**：支持通过 Antigravity CLI (`agy`) 或 `omp` 查询，并在 Antigravity 中完成登录。插件默认开启智能探测：优先尝试 `agy` CLI，若未安装或执行异常则自动平滑回退至 `omp`。
 - **Codex**：安装 Node.js，并通过 Codex CLI 登录，使本机存在 `~/.codex/auth.json`。
 - **CodeBuddy**：安装 Node.js，复用 CodeBuddy CLI 的登录文件。只读取应用数据目录下的 `CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info`（Windows 根目录为 `%LOCALAPPDATA%`，macOS 为 `~/Library/Application Support`，Linux 为 `$XDG_DATA_HOME` 或 `~/.local/share`）。不遍历目录、不读取 WorkBuddy 或其他认证文件。需要该文件中存在有效的明文访问令牌；新版 CLI 的加密凭据及 IDE 的加密登录存储目前不支持，IDE 重新登录不会更新此文件。
@@ -53,6 +54,7 @@
 - `network:management-api.x.ai:443`：向 xAI Management API 只读查询团队账单额度。
 - `network:opencode.ai:443`、`network:open.bigmodel.cn:443`、`network:api.z.ai:443`、`network:api.kimi.com:443`：使用填写的套餐 API Key 查询对应服务的配额。
 - `network:models.dev:443`：扫描器通过 HTTPS 下载公开模型价目表；只发送固定地址的 GET 请求，不上传 Token 记录、对话或登录信息。价格缓存位于 `~/.ccgui-next/plugin-data/ai-quota-monitor/pricing-v1.json`。
+- `usage.read` 由 CC GUI 增量扫描本地会话日志并按天查询。插件只保留汇总，不保存项目路径或会话正文。
 - `limits.read`：向 CC GUI 宿主请求 Claude Code 与 Grok Build 的额度窗口。登录凭据由宿主在授权后读取。拒绝后，可从插件详情页检查或更改授权。
 - `storage`：保存原有服务的额度缓存、展示列表及其他设置。输入的 API Key 和服务密码仅用于当次运行，隐藏或断开服务后清除。
 - `events`：读取当前会话的引擎标识，用于状态栏自动聚焦；不读取会话消息。
@@ -62,11 +64,13 @@ Codex 用量请求只发往声明的 `chatgpt.com` 域名；CodeBuddy 请求发�
 
 ## 刷新与设置
 
+切换到「用量」时，缓存缺失、跨天、上次刷新失败或已满一分钟会触发一次更新。面板显示用量的查询时间。当天刷新失败时保留当天上次结果并提示重试。跨天后隐藏旧汇总，刷新成功才显示新一天的数字。补充来源读取失败时仍可查看宿主用量，面板会提示统计范围。
+
 可以在插件设置中调整自动刷新间隔（0 表示关闭自动刷新）、底部状态栏显示模式和低额度阈值。弹窗中的刷新按钮更新当前服务或用量视图。「AI 配额: 刷新用量与积分」命令会刷新所有可见且已连接的服务和本地用量。Claude 和 Grok 订阅通过连接按钮或手动刷新查询。本地用量结果会压缩传回界面，较大结果分段读取，完整读取后更新缓存。分段传输使用的临时文件仅包含统计汇总，保存在插件数据目录，读取结束后清理。
 
 ## 成本估算与价格同步
 
-TokenTracker、原生 Codex / Claude Code 日志及旧数据库共用一个价目表。自动扫描时每 24 小时从 [models.dev](https://models.dev) 更新价格，手动刷新用量会立即重新同步并重算所有历史汇总。页面显示来源、更新时间与同步失败状态；失败时保留上次有效缓存，首次离线使用内置价格。
+宿主支持的引擎直接使用 CC GUI 返回的估算金额和未定价状态。其他工具和旧环境的本地扫描器每 24 小时从 [models.dev](https://models.dev) 更新价格，手动刷新用量时立即同步这些价格。同步失败时保留上次有效价格，首次离线使用内置价格。
 
 内置快照于 2026-11-29 对照 [OpenAI 官方价格](https://developers.openai.com/api/docs/pricing) 和 [Claude 官方价格](https://platform.claude.com/docs/en/about-claude/pricing) 核验，包含最新 GPT 6.2、Claude Fable / Mythos 5.2、Opus / Sonnet / Haiku 5.5 等模型。价格单位为美元 / 百万 Token。同步源为第三方公开目录，可能与官方最新调整存在时间差。
 
@@ -74,6 +78,6 @@ TokenTracker、原生 Codex / Claude Code 日志及旧数据库共用一个价�
 
 ## 开发与打包
 
-界面源码在 `src/main.js`，配额接口在 `src/quota-services.js`，用量传输在 `src/usage-transport.js`。构建时合为根目录的 `main.js`，可直接从本地目录安装。`scripts/usage-scanner.cjs`、`scripts/usage-transfer.cjs`、`scripts/usage-pricing.cjs` 与 `scripts/pricing-snapshot.json` 在构建时合并为单文件 `usage-scanner.cjs`，插件没有运行时外部模块依赖。manifest.json 声明插件信息、权限与设置项，styles.css 定义状态栏和弹窗样式。
+`scripts/usage-summary.cjs` 提供日期判断、宿主用量转换和各时段汇总，构建时同时用于插件和独立扫描器。界面源码在 `src/main.js`，配额接口在 `src/quota-services.js`，用量传输在 `src/usage-transport.js`。构建时合为根目录的 `main.js`，可直接从本地目录安装。`scripts/usage-scanner.cjs`、`scripts/usage-transfer.cjs`、`scripts/usage-pricing.cjs` 与 `scripts/pricing-snapshot.json` 在构建时合并为单文件 `usage-scanner.cjs`，插件没有运行时外部模块依赖。manifest.json 声明插件信息、权限与设置项，styles.css 定义状态栏和弹窗样式。
 
 运行 pnpm test 执行配额接口、展示偏好和本地用量扫描测试。pnpm build 会同步本地安装入口并生成 dist/ 发布包；pnpm validate 检查 manifest、权限声明、README 图片和发布产物。推送与 manifest 版本一致的 Git tag 后，GitHub Actions 会构建并发布安装所需的文件。

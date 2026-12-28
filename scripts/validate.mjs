@@ -15,8 +15,8 @@ async function read(relativePath) {
 }
 
 const manifestBuffer = await read("manifest.json");
-const sources = await Promise.all(["src/quota-services.js", "src/usage-transport.js", "src/main.js"].map(read));
-const source = sources.every(Boolean) ? Buffer.from(sources.map((part) => part.toString("utf8")).join("\n")) : null;
+const sources = await Promise.all(["scripts/usage-summary.cjs", "src/quota-services.js", "src/usage-transport.js", "src/main.js"].map(read));
+const source = sources.every(Boolean) ? Buffer.from(sources.map((part) => part.toString("utf8")).join("\n").replace(/^module\.exports = .*;$/m, "")) : null;
 const installedEntry = await read("main.js");
 const styles = await read("styles.css");
 const readme = await read("README.md");
@@ -64,6 +64,7 @@ if (source) {
     ["https://api.z.ai", "network:api.z.ai:443"],
     ["https://api.kimi.com", "network:api.kimi.com:443"],
     ["ctx.limits", "limits.read"],
+    ["ctx.usage", "usage.read"],
     ["plugin_exec_run", "exec:node"],
     ["google-antigravity", "exec:omp"],
     ["agy", "exec:agy"],
